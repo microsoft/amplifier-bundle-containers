@@ -2,11 +2,44 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-from dataclasses import dataclass
+import os
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .runtime import ContainerRuntime
+
+COMPOSE_POLICY_CAPABILITY = "containers.compose_policy.v1"
+
+
+class ComposePolicyError(Exception):
+    """A safe, fixed-text failure at the protected Compose boundary."""
+
+
+@dataclass(frozen=True)
+class PreparedCompose:
+    """Resolved settings, not an immutable snapshot of external data files."""
+
+    source: str
+    project: str
+    directory: str
+    cwd: str
+    runtime: str
+    source_hash: str
+    environment: dict[str, str] = field(repr=False)
+    env_files: tuple[tuple[str, str], ...] = field(repr=False)
+    canonical: str = field(repr=False)
+
+    def identity(self, policy: dict[str, Any], session_id: str) -> str:
+        binding = {
+            **vars(self),
+            "policy": policy,
+            "session_id": session_id,
+        }
+        return hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
 
 
 @dataclass
@@ -33,6 +66,147 @@ class ComposeManager:
         """Check if docker compose (v2 plugin) is available."""
         result = await self.runtime.run("compose", "version", timeout=10)
         return result.returncode == 0
+
+    async def prepare(self, compose_file: str, project_name: str) -> PreparedCompose:
+        """Use the engine's resolver with the same source base/env/profile context."""
+        source = os.path.abspath(compose_file)
+        directory = os.path.dirname(source)
+        environment = dict(os.environ)
+        cwd = os.getcwd()
+        # With explicit --project-directory, Compose defaults to that .env.
+        # Freeze dotenv inputs too: they can select profiles or execution modes,
+        # not merely interpolate service values. Explicit COMPOSE_ENV_FILES are
+        # relative to the original cwd. The engine roundtrip below is the arbiter.
+        env_paths = environment.get("COMPOSE_ENV_FILES", "").split(",")
+        if not any(env_paths):
+            dotenv = Path(directory) / ".env"
+            disabled = environment.get("COMPOSE_DISABLE_ENV_FILE", "").lower() in ("true", "1")
+            env_paths = [str(dotenv)] if not disabled and dotenv.exists() else []
+        env_files = tuple(
+            (os.path.abspath(path), Path(path).read_text()) for path in env_paths
+        )
+        runtime = await self.runtime.detect()
+        if runtime is None:
+            raise ComposePolicyError("Compose runtime is unavailable.")
+        source_hash = hashlib.sha256(Path(source).read_bytes()).hexdigest()
+        result = await self.runtime.run(
+            "compose", "-f", source, "-p", project_name,
+            "--project-directory", directory, "config", "--format", "json",
+            timeout=60, env=environment, cwd=cwd,
+        )
+        if result.returncode != 0:
+            # Resolver errors/warnings can contain interpolated secrets.
+            raise ComposePolicyError("Compose effective configuration could not be resolved.")
+        try:
+            data = json.loads(result.stdout)
+            if not isinstance(data, dict) or not isinstance(data.get("services"), dict):
+                raise ValueError
+            # These must have been merged by the engine, not deferred until up.
+            if "include" in data or any(
+                key in service
+                for service in data["services"].values()
+                for key in ("extends", "env_file")
+            ):
+                raise ValueError
+        except (ValueError, TypeError):
+            raise ComposePolicyError("Compose configuration is not fully normalized.") from None
+        return PreparedCompose(
+            source, project_name, directory, cwd, runtime, source_hash,
+            environment, env_files, json.dumps(data, sort_keys=True),
+        )
+
+    async def guarded_up(
+        self, compose_file: str, project_name: str, coordinator: Any, policy: Any
+    ) -> ComposeResult:
+        """Enforce optional policy even for direct execute, then run the checked plan."""
+        try:
+            plan = await self.prepare(compose_file, project_name)
+            rules = policy.compose_policy()
+            identity = plan.identity(rules, coordinator.session_id)
+            risks = policy.evaluate_compose(json.loads(plan.canonical))
+            approval = getattr(coordinator, "approval_system", None)
+            request = getattr(approval, "request_approval", None)
+            if not callable(request):
+                raise ComposePolicyError("Compose approval capability is unavailable.")
+            if risks:
+                # No service names, paths, expanded values, or arbitrary config in prompts.
+                prompt = (
+                    "Container Compose safety review required.\n"
+                    f"Plan: {identity}\n"
+                    "Risk categories: " + ", ".join(sorted(risks)) + "\n"
+                    "External file data and image/build contents are not frozen.\n"
+                    "Allow this exact plan?"
+                )
+                decision = await request(
+                    prompt=prompt, options=["allow", "deny"], timeout=300.0, default="deny"
+                )
+                if decision != "allow":
+                    raise ComposePolicyError("Compose operation was not approved.")
+
+            # Always re-resolve; any change across approval invalidates the decision.
+            current = await self.prepare(compose_file, project_name)
+            active = coordinator.get_capability(COMPOSE_POLICY_CAPABILITY)
+            if (
+                active is not policy
+                or current.identity(policy.compose_policy(), coordinator.session_id) != identity
+            ):
+                raise ComposePolicyError("Compose plan or execution context changed; retry review.")
+
+            # Compose's JSON output is already interpolation-escaped. Roundtrip it
+            # through the actual resolver rather than guessing dollar/path semantics.
+            with tempfile.TemporaryDirectory(prefix="amp-compose-plan-") as private_dir:
+                os.chmod(private_dir, 0o700)
+                frozen = Path(private_dir) / "compose.json"
+                fd = os.open(frozen, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as stream:
+                    stream.write(plan.canonical)
+                env_args = []
+                for index, (_, content) in enumerate(plan.env_files):
+                    env_path = Path(private_dir) / f"env-{index}"
+                    fd = os.open(env_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "w") as stream:
+                        stream.write(content)
+                    env_args.extend(["--env-file", str(env_path)])
+                if not env_args:
+                    env_args = ["--env-file", os.devnull]
+                verified = await self.runtime.run(
+                    "compose", "-f", str(frozen), "-p", plan.project,
+                    "--project-directory", plan.directory, *env_args,
+                    "config", "--format", "json",
+                    timeout=60, env=plan.environment, cwd=plan.cwd,
+                )
+                if (
+                    verified.returncode != 0
+                    or json.dumps(json.loads(verified.stdout), sort_keys=True) != plan.canonical
+                ):
+                    raise ComposePolicyError("Compose cannot preserve the prepared configuration.")
+                # Recheck context after the last await; up uses the captured env/cwd.
+                detected = await self.runtime.detect()
+                if (
+                    dict(os.environ) != plan.environment or os.getcwd() != plan.cwd
+                    or detected != plan.runtime
+                    or coordinator.get_capability(COMPOSE_POLICY_CAPABILITY) is not policy
+                    or plan.identity(policy.compose_policy(), coordinator.session_id) != identity
+                ):
+                    raise ComposePolicyError("Compose execution context changed; retry review.")
+                result = await self.runtime.run(
+                    "compose", "-f", str(frozen), "-p", plan.project,
+                    "--project-directory", plan.directory, *env_args, "up", "-d",
+                    timeout=300, env=plan.environment, cwd=plan.cwd,
+                )
+                # Do not return expanded config or engine output that may echo secrets.
+                return ComposeResult(
+                    result.returncode == 0, "",
+                    "" if result.returncode == 0
+                    else "Compose startup failed; inspect runtime state.",
+                )
+        except ComposePolicyError as exc:
+            return ComposeResult(False, "", str(exc))
+        except Exception:
+            # Approval/adapter/resolution exceptions must fail closed without raw text.
+            return ComposeResult(
+                False, "", "Compose policy check or execution failed; inspect state."
+            )
 
     async def up(
         self,

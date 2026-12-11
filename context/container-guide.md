@@ -532,6 +532,46 @@ The tool:
 `destroy` automatically runs `compose down` to tear down infrastructure services.
 `status` includes compose service status alongside primary container info.
 
+### Optional Compose safety boundary
+
+Use matching revisions of **tool-containers and hooks-container-safety** to
+enable Compose review. The hook registers `containers.compose_policy.v1`; the
+tool queries it inside create, including direct `execute()` calls. Installing
+only the plain tool retains the legacy, unprotected Compose behavior. The hook's
+ordinary top-level mount policy is unchanged.
+Compose inspection additionally recognizes sensitive-system-path descendants,
+socket files and runtime socket directories; ordinary project binds under a
+user home retain their existing treatment.
+
+With this pair enabled, both inline and file inputs are resolved by the actual
+Compose `config --format json` command. Unknown settings and elevated privileges
+require review, not a blanket ban. Privileged services, added capabilities,
+devices, host/shared namespaces, socket binds and additional security options
+can proceed when the coordinator's existing approval system returns `allow`.
+The host may satisfy this through its delegated authority; the tool does not
+require a separate human interaction or accept an input `approved` flag.
+Missing approval support, denial, adapter failure or an unpreservable normalized
+configuration stops before Compose startup. Benign plans do not prompt, though
+the approval capability must be present.
+
+Approval binds a digest of the effective plan, original source identity/base,
+runtime, working directory, process environment, dotenv inputs, policy and
+session. The tool re-resolves after approval and rejects changes. It then checks
+that a private mode-0600 JSON plan roundtrips through the engine without changing
+settings, and starts that plan with the same project directory and captured
+environment/dotenv files. Expanded configuration is never placed in approval
+prompts or returned errors. Temporary prepared files are removed on completion
+or cancellation. File input is not overwritten; inline input keeps its existing
+host-temporary-file-relative base directory.
+
+This binds **execution settings, not all external data bytes**. Bind contents,
+config/secret file contents, Dockerfiles/build contexts, external resources,
+image tags and client/daemon configuration remain mutable references. Review
+does not attest to their contents or isolate an approved privileged workload.
+Existing sibling accounting/cleanup limitations are not changed here.
+Engines that cannot normalize or faithfully roundtrip a configuration are
+rejected by the optional boundary rather than silently falling back to raw YAML.
+
 ### Manual Translation (For Fine-Grained Control)
 
 For cases where you need our provisioning on multiple services or want individual control, you can still translate compose YAML into individual tool calls:

@@ -8,6 +8,8 @@ it for environments where safety policies are desired.
 from __future__ import annotations
 
 import logging
+import os
+import stat
 from typing import Any
 
 from amplifier_core.models import HookResult
@@ -15,6 +17,24 @@ from amplifier_core.models import HookResult
 __amplifier_module_type__ = "hook"
 
 logger = logging.getLogger(__name__)
+
+COMPOSE_POLICY_CAPABILITY = "containers.compose_policy.v1"
+
+# Fields with understood semantics. New engine fields require review, not a
+# silent safe classification. Values/names are never copied into risk summaries.
+COMPOSE_SERVICE_FIELDS = set("""
+attach annotations blkio_config build cap_add cap_drop cgroup cgroup_parent
+command configs container_name cpu_count cpu_percent cpu_period cpu_quota cpu_rt_period
+cpu_rt_runtime cpu_shares cpus cpuset credential_spec depends_on deploy develop
+device_cgroup_rules devices dns dns_opt dns_search domainname entrypoint environment
+expose extra_hosts gpus group_add healthcheck hostname image init ipc isolation labels
+label_file links logging mac_address mem_limit mem_reservation mem_swappiness memswap_limit
+network_mode networks oom_kill_disable oom_score_adj pid pids_limit platform ports
+post_start pre_stop privileged profiles pull_policy read_only restart runtime scale
+secrets security_opt shm_size stdin_open stop_grace_period stop_signal storage_opt
+sysctls tmpfs tty ulimits use_api_socket user userns_mode uts volumes volumes_from
+working_dir
+""".split())
 
 
 # Paths that require approval when used as bind mount sources
@@ -54,6 +74,151 @@ class ContainerSafetyHooks:
         self.max_containers = self.config.get("max_containers_per_session", 10)
         self.auto_cleanup = self.config.get("auto_cleanup_on_session_end", True)
         self._session_containers: list[str] = []
+
+    def compose_policy(self) -> dict[str, Any]:
+        """Serializable identity of the effective policy, bound into plan approval."""
+        return {
+            "version": 1,
+            "require_approval_for": sorted(self.require_approval),
+            "sensitive_mount_prefixes": list(self.sensitive_prefixes),
+        }
+
+    def evaluate_compose(self, data: dict[str, Any]) -> list[str]:
+        """Classify the engine-resolved plan; no raw config in returned categories."""
+        risks: set[str] = set()
+        if set(data) - {"name", "services", "networks", "volumes", "configs", "secrets"}:
+            risks.add("unrecognized_configuration")
+        for service in data["services"].values():
+            if set(service) - COMPOSE_SERVICE_FIELDS:
+                risks.add("unrecognized_service_settings")
+            if service.get("privileged"):
+                risks.add("privileged")
+            if service.get("cap_add"):
+                risks.add("added_capabilities")
+            if (
+                service.get("devices") or service.get("device_cgroup_rules")
+                or service.get("blkio_config")
+            ):
+                risks.add("devices")
+            if any(service.get(key) == "host" for key in ("pid", "ipc", "uts", "userns_mode")):
+                risks.add("host_namespaces")
+            if service.get("network_mode") == "host" and "host_network" in self.require_approval:
+                risks.add("host_network")
+            if (
+                str(service.get("network_mode", "")).startswith(("container:", "service:"))
+                or service.get("pid") not in (None, "", "private")
+                or service.get("ipc") not in (None, "", "private", "shareable")
+            ):
+                risks.add("shared_namespaces")
+            if service.get("gpus") and "gpu_access" in self.require_approval:
+                risks.add("gpu_access")
+            # Security-related constructs whose full semantics aren't classified
+            # here stay usable through explicit host approval.
+            for key in (
+                "cgroup", "cgroup_parent", "credential_spec", "develop", "isolation",
+                "post_start", "pre_stop", "runtime", "sysctls", "use_api_socket",
+                "volumes_from", "storage_opt", "label_file", "oom_kill_disable",
+            ):
+                if service.get(key):
+                    risks.add("additional_security_settings")
+            if any(
+                opt not in ("no-new-privileges", "no-new-privileges:true")
+                for opt in service.get("security_opt", [])
+            ):
+                risks.add("security_options")
+            for volume in service.get("volumes", []):
+                if set(volume) - {
+                    "type", "source", "target", "read_only", "bind", "volume", "tmpfs", "consistency",
+                }:
+                    risks.add("unrecognized_mount_settings")
+                if volume.get("type") == "bind":
+                    bind = volume.get("bind", {})
+                    if (
+                        set(bind) - {"create_host_path", "propagation", "selinux"}
+                        or bind.get("propagation") not in (None, "", "rprivate")
+                        or bind.get("selinux")
+                    ):
+                        risks.add("bind_permissions")
+                    source = os.path.realpath(volume.get("source", ""))
+                    target = volume.get("target", "")
+                    try:
+                        socket_source = stat.S_ISSOCK(os.stat(source).st_mode)
+                    except OSError:
+                        socket_source = False  # May be a not-yet-created bind directory.
+                    if (
+                        socket_source or source.endswith((".sock", ".socket"))
+                        or target.endswith((".sock", ".socket"))
+                        or source == "/run" or source.startswith("/run/")
+                    ):
+                        risks.add("socket_binds")
+                    if (
+                        "sensitive_mounts" in self.require_approval
+                        and (
+                            self._is_sensitive_path(source)
+                            or any(
+                                source.startswith(prefix.rstrip("/") + "/")
+                                for prefix in self.sensitive_prefixes
+                                if prefix.rstrip("/") not in ("", "/home")
+                            )
+                        )
+                    ):
+                        risks.add("sensitive_mounts")
+                    if (
+                        "ssh_forwarding" in self.require_approval
+                        and ".ssh" in source.split("/")
+                    ):
+                        risks.add("ssh_forwarding")
+                elif volume.get("type") not in ("volume", "tmpfs"):
+                    risks.add("unrecognized_mount_type")
+            deploy = service.get("deploy", {})
+            if set(deploy) - {
+                "endpoint_mode", "labels", "mode", "placement", "replicas", "resources",
+                "restart_policy", "rollback_config", "update_config",
+            }:
+                risks.add("unrecognized_deployment_settings")
+            devices = deploy.get("resources", {}).get("reservations", {}).get("devices", [])
+            if devices:
+                risks.add("devices")
+            build = service.get("build", {})
+            if isinstance(build, dict) and (
+                set(build) - {
+                    "context", "dockerfile", "dockerfile_inline", "args", "additional_contexts",
+                    "cache_from", "cache_to", "extra_hosts", "isolation", "labels", "network",
+                    "no_cache", "platforms", "privileged", "pull", "secrets", "shm_size", "ssh",
+                    "tags", "target", "ulimits", "entitlements", "provenance", "sbom",
+                }
+                or any(build.get(key) for key in ("privileged", "entitlements", "ssh", "isolation"))
+                or build.get("network") == "host"
+            ):
+                risks.add("build_permissions")
+        for volume in data.get("volumes", {}).values():
+            if (
+                volume.get("driver_opts") or volume.get("driver") not in (None, "local")
+                or set(volume) - {"name", "driver", "driver_opts", "external", "labels"}
+            ):
+                risks.add("volume_driver_settings")
+            if volume.get("external"):
+                risks.add("external_resources")
+        for network in data.get("networks", {}).values():
+            ipam = network.get("ipam", {})
+            if (
+                network.get("driver_opts") or network.get("driver") not in (None, "bridge")
+                or ipam.get("driver") not in (None, "default")
+                or set(ipam) - {"driver", "config", "options"}
+                or ipam.get("options")
+                or set(network) - {
+                    "name", "driver", "driver_opts", "external", "labels", "attachable",
+                    "enable_ipv4", "enable_ipv6", "internal", "ipam",
+                }
+            ):
+                risks.add("network_driver_settings")
+            if network.get("external"):
+                risks.add("external_resources")
+        for kind in ("configs", "secrets"):
+            for resource in data.get(kind, {}).values():
+                if set(resource) - {"name", "file", "external", "environment", "content", "labels"}:
+                    risks.add("unrecognized_resource_settings")
+        return sorted(risks)
 
     async def handle_tool_pre(self, event: str, data: dict[str, Any]) -> HookResult:
         """Inspect container tool calls and enforce policies."""
@@ -193,6 +358,9 @@ class ContainerSafetyHooks:
 async def mount(coordinator: Any, config: dict[str, Any] | None = None) -> Any:
     """Amplifier module mount point."""
     hooks = ContainerSafetyHooks(config=config)
+    # A paired tool queries this at execution time, including direct execute().
+    # Refuse an unsupported coordinator rather than silently claiming protection.
+    coordinator.register_capability(COMPOSE_POLICY_CAPABILITY, hooks)
 
     # Register hook handlers
     if hasattr(coordinator, "hooks"):

@@ -109,8 +109,11 @@ class MetadataStore:
 class ContainersTool:
     """Manages Docker/Podman containers for isolated workloads."""
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self, config: dict[str, Any] | None = None, *, coordinator: Any = None
+    ) -> None:
         self.config = config or {}
+        self.coordinator = coordinator
         self.runtime = ContainerRuntime()
         self.provisioner = ContainerProvisioner(self.runtime)
         self.store = MetadataStore()
@@ -591,8 +594,25 @@ class ContainersTool:
 
             assert compose_file_path is not None  # guaranteed by if-branch above
 
-            # Run compose up
-            compose_result = await compose_mgr.up(compose_file_path, compose_project)
+            # Resolve the optional safety capability at execution time (mount
+            # order independent), not only through the orchestrator's tool:pre.
+            from .compose import COMPOSE_POLICY_CAPABILITY, ComposeResult
+
+            try:
+                policy = (
+                    self.coordinator.get_capability(COMPOSE_POLICY_CAPABILITY)
+                    if self.coordinator is not None
+                    else None
+                )
+                if policy is not None:
+                    compose_result = await compose_mgr.guarded_up(
+                        compose_file_path, compose_project, self.coordinator, policy
+                    )
+                else:
+                    # Explicit legacy behavior when the optional safety pair is absent.
+                    compose_result = await compose_mgr.up(compose_file_path, compose_project)
+            except Exception:
+                compose_result = ComposeResult(False, "", "Compose policy capability failed.")
             if not compose_result.success:
                 # Clean up temp file if we created one
                 if compose_content:
@@ -600,9 +620,11 @@ class ContainersTool:
                         os.unlink(compose_file_path)
                     except OSError:
                         pass
-                return self._wrap_result(
-                    {"error": f"docker compose up failed: {compose_result.stderr.strip()}"}
-                )
+                # Return a dict for execute's single ToolResult wrapping. A
+                # policy refusal does not mean `up` was attempted.
+                return {
+                    "error": f"Compose operation did not complete: {compose_result.stderr.strip()}"
+                }
 
             # Get the compose network so our primary container can join it
             compose_network = await compose_mgr.get_network_name(compose_project)
@@ -1519,6 +1541,6 @@ class ContainersTool:
 
 async def mount(coordinator: Any, config: dict[str, Any] | None = None) -> Any:
     """Amplifier module mount point."""
-    tool = ContainersTool(config=config)
+    tool = ContainersTool(config=config, coordinator=coordinator)
     await coordinator.mount("tools", tool, name="containers")
     return tool
