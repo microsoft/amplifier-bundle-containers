@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -727,8 +728,10 @@ class ContainersTool:
             gh_env_vars = await self.provisioner.extract_gh_token()
             env_vars.update(gh_env_vars)
 
+        env_arg_indices: list[int] = []
         for key, value in env_vars.items():
             args.extend(["-e", f"{key}={value}"])
+            env_arg_indices.append(len(args) - 1)
 
         # Compute exec_user for later use in docker exec (NOT docker run)
         # Container runs as root for setup; exec commands use mapped user
@@ -765,10 +768,27 @@ class ContainersTool:
         if result.returncode != 0:
             # Clean up any dead container left behind by the failed run
             await self.runtime.run("rm", "-f", name, timeout=10)
+            # Mask all env values in diagnostics only; keep runtime argv untouched.
+            diagnostic_args = args.copy()
+            for index in env_arg_indices:
+                key = diagnostic_args[index].partition("=")[0]
+                diagnostic_args[index] = f"{key}=[REDACTED]"
+            stderr = result.stderr
+            env_values = sorted(
+                {str(value) for value in env_vars.values()} - {""}, key=len, reverse=True
+            )
+            if env_values:
+                # A runtime may echo argv or raw values in its error text. Match
+                # literally, longest first, without reprocessing replacements.
+                stderr = re.sub(
+                    "|".join(re.escape(value) for value in env_values),
+                    "[REDACTED]",
+                    stderr,
+                )
             return self._wrap_result(
                 {
-                    "error": f"Failed to create container: {result.stderr.strip()}",
-                    "command_hint": f"{await self.runtime.detect()} {' '.join(args)}",
+                    "error": f"Failed to create container: {stderr.strip()}",
+                    "command_hint": f"{await self.runtime.detect()} {' '.join(diagnostic_args)}",
                 }
             )
 

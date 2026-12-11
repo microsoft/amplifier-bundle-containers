@@ -152,6 +152,116 @@ async def test_list_empty(tool: ContainersTool):
 
 
 # ---------------------------------------------------------------------------
+# Create failure diagnostics
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("echo_env", [False, True])
+async def test_create_failure_redacts_env_diagnostics(
+    tool: ContainersTool, monkeypatch: pytest.MonkeyPatch, echo_env: bool
+):
+    """Failure diagnostics hide every env value without changing runtime argv."""
+    tool._preflight_passed = True
+    passthrough = {"CONTAINERS_TEST_VALUE": "passthrough-sentinel"}
+    explicit = {
+        "API_KEY": "explicit-sentinel",
+        "ORDINARY_SETTING": "ordinary-sentinel",
+        "MULTILINE": "line-one-sentinel\nline-two-sentinel",
+        "WITH_EQUALS": "equals-sentinel=value",
+        "REGEX_CHARS": "literal-sentinel[.*](value)",
+        "OVERLAPPING": "explicit-sentinel-longer",
+        "EMPTY": "",
+    }
+    gh_env = {"GH_TOKEN": "gh-sentinel"}
+    expected_env = {**passthrough, **explicit, **gh_env}
+    for key, value in passthrough.items():
+        monkeypatch.setenv(key, value)
+    tool.provisioner.extract_gh_token = AsyncMock(return_value=gh_env)
+
+    async def _mock_run(*args: str, **kwargs: object) -> CommandResult:
+        if args[0] == "run":
+            stderr = "runtime rejected request"
+            if echo_env:
+                stderr += "\n" + " ".join(args)
+                stderr += "\n" + "\n".join(expected_env.values())
+            return CommandResult(1, "", stderr)
+        return CommandResult(0, "", "")
+
+    tool.runtime.run = AsyncMock(side_effect=_mock_run)
+    result = await tool.execute(
+        {
+            "operation": "create",
+            "name": "test-redacted",
+            "image": "alpine:3.19",
+            "mount_cwd": False,
+            "forward_gh": True,
+            "env_passthrough": list(passthrough),
+            "env": explicit,
+        }
+    )
+
+    assert result["error"].startswith("Failed to create container: runtime rejected request")
+    assert result["command_hint"].startswith("docker run -d --name test-redacted")
+    assert "alpine:3.19" in result["command_hint"]
+    for key, value in expected_env.items():
+        assert f"-e {key}=[REDACTED]" in result["command_hint"]
+        if value:
+            assert value not in str(result)
+    # Check the individual lines too, not just the full multiline value.
+    assert "line-one-sentinel" not in str(result)
+    assert "line-two-sentinel" not in str(result)
+    assert "explicit-sentinel-longer" not in str(result)
+    assert "-longer" not in str(result)
+    run_args = tool.runtime.run.call_args_list[0].args
+    actual_env = [run_args[index + 1] for index, arg in enumerate(run_args[:-1]) if arg == "-e"]
+    assert actual_env == [f"{key}={value}" for key, value in expected_env.items()]
+    tool.runtime.run.assert_any_await("rm", "-f", "test-redacted", timeout=10)
+    assert explicit["API_KEY"] == "explicit-sentinel"
+    assert gh_env == {"GH_TOKEN": "gh-sentinel"}
+
+
+@pytest.mark.asyncio
+async def test_create_failure_without_env_keeps_diagnostics(tool: ContainersTool):
+    """No-env failures retain useful runtime details without special handling."""
+    tool._preflight_passed = True
+    tool.runtime.run = AsyncMock(return_value=CommandResult(1, "", " missing image \n"))
+    result = await tool.execute(
+        {
+            "operation": "create",
+            "name": "test-no-env",
+            "forward_gh": False,
+            "env_passthrough": "none",
+        }
+    )
+    assert result["error"] == "Failed to create container: missing image"
+    assert "-e " not in result["command_hint"]
+    assert "ubuntu:24.04" in result["command_hint"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [1234, True, " \nwhitespace-sentinel\n "])
+async def test_create_failure_redacts_rendered_env_values(
+    tool: ContainersTool, value: str | int | bool
+):
+    """Match the runtime's string rendering and redact before trimming stderr."""
+    tool._preflight_passed = True
+    tool.runtime.run = AsyncMock(return_value=CommandResult(1, "", str(value)))
+    result = await tool.execute(
+        {
+            "operation": "create",
+            "name": "test-rendered-env",
+            "forward_gh": False,
+            "env_passthrough": "none",
+            "env": {"SETTING": value},
+        }
+    )
+    assert result["error"] == "Failed to create container: [REDACTED]"
+    assert "-e SETTING=[REDACTED]" in result["command_hint"]
+    assert f"SETTING={value}" in tool.runtime.run.call_args_list[0].args
+
+
+# ---------------------------------------------------------------------------
 # Provisioning report in create
 # ---------------------------------------------------------------------------
 

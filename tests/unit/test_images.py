@@ -159,6 +159,48 @@ def _make_mock_proc(returncode: int = 0, stderr: str = "") -> MagicMock:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "repo_url",
+    [
+        "https://example.com/repo.git",
+        "ssh://git@example.com/team/repo.git",
+        "git@example.com:team/repo.git",
+        "file:///local/repo.git",
+        "/local/repo.git",
+        "../local repo",
+        "--option-like-repo",
+    ],
+)
+async def test_detect_clone_separates_options_from_repo(repo_url: str, tmp_path: Path):
+    """Host clone treats all repository references as unchanged positional data."""
+    with (
+        patch(
+            "amplifier_module_tool_containers.images.tempfile.mkdtemp",
+            return_value=str(tmp_path),
+        ),
+        patch(
+            "amplifier_module_tool_containers.images.asyncio.create_subprocess_exec",
+            return_value=_make_mock_proc(0),
+        ) as subprocess_exec,
+        patch("amplifier_module_tool_containers.images._shutil.rmtree") as cleanup,
+    ):
+        assert await detect_repo_purpose(repo_url) == ("general", [])
+
+    subprocess_exec.assert_awaited_once_with(
+        "git",
+        "clone",
+        "--depth=1",
+        "--quiet",
+        "--",
+        repo_url,
+        str(tmp_path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    cleanup.assert_called_once_with(str(tmp_path), ignore_errors=True)
+
+
+@pytest.mark.asyncio
 async def test_detect_python_pyproject(tmp_path: Path):
     """pyproject.toml triggers python purpose with uv install hint."""
     # Create marker file in the temp dir that will act as the clone target
