@@ -763,34 +763,63 @@ class ContainersTool:
         args.append(image)
         args.extend(["/bin/sh", "-c", "while true; do sleep 1 2>/dev/null || true; done"])
 
-        # Create the container
-        result = await self.runtime.run(*args, timeout=120)
-        if result.returncode != 0:
-            # Clean up any dead container left behind by the failed run
-            await self.runtime.run("rm", "-f", name, timeout=10)
+        # Create the container. Exceptions may contain raw argv; never render
+        # them. They also do not establish whether the runtime created anything.
+        runtime_name: str | None = None
+        result = None
+        try:
+            runtime_name = await self.runtime.detect()
+            result = await self.runtime.run(*args, timeout=120)
+        except Exception:
+            pass  # Report an unknown outcome below; cancellation still propagates.
+
+        if result is None or result.returncode != 0:
             # Mask all env values in diagnostics only; keep runtime argv untouched.
+            # Everything after env construction only appends to args, so the
+            # recorded indices still identify exactly the env operands.
             diagnostic_args = args.copy()
             for index in env_arg_indices:
                 key = diagnostic_args[index].partition("=")[0]
                 diagnostic_args[index] = f"{key}=[REDACTED]"
-            stderr = result.stderr
-            env_values = sorted(
-                {str(value) for value in env_vars.values()} - {""}, key=len, reverse=True
-            )
-            if env_values:
-                # A runtime may echo argv or raw values in its error text. Match
-                # literally, longest first, without reprocessing replacements.
-                stderr = re.sub(
-                    "|".join(re.escape(value) for value in env_values),
-                    "[REDACTED]",
-                    stderr,
+            failure: dict[str, Any] = {
+                "error": (
+                    "Container creation outcome is unknown after a runtime exception. "
+                    "Inspect the named container before retrying."
+                ),
+                "command_hint": f"{runtime_name or 'docker/podman'} {' '.join(diagnostic_args)}",
+            }
+            if result is not None:
+                env_values = sorted(
+                    {str(value) for value in env_vars.values()} - {""}, key=len, reverse=True
                 )
-            return self._wrap_result(
-                {
-                    "error": f"Failed to create container: {stderr.strip()}",
-                    "command_hint": f"{await self.runtime.detect()} {' '.join(diagnostic_args)}",
-                }
-            )
+                env_pattern = (
+                    re.compile("|".join(re.escape(value) for value in env_values))
+                    if env_values
+                    else None
+                )
+
+                def redact(text: str) -> str:
+                    # Include even short ordinary values, despite lost numeric
+                    # detail in stderr. Keep the runtime return code separately.
+                    return (
+                        env_pattern.sub("[REDACTED]", text) if env_pattern else text
+                    ).strip()
+
+                failure["error"] = f"Failed to create container: {redact(result.stderr)}"
+                failure["returncode"] = result.returncode
+                # Preserve the primary failure if best-effort cleanup fails too.
+                try:
+                    cleanup = await self.runtime.run("rm", "-f", name, timeout=10)
+                    if cleanup.returncode != 0:
+                        failure["cleanup_error"] = (
+                            f"Container cleanup failed: {redact(cleanup.stderr)}"
+                        )
+                        failure["cleanup_returncode"] = cleanup.returncode
+                except Exception:
+                    failure["cleanup_error"] = (
+                        "Container cleanup raised an exception; removal was not confirmed."
+                    )
+            return self._wrap_result(failure)
 
         container_id = result.stdout.strip()[:12]
 
@@ -1028,16 +1057,29 @@ class ContainersTool:
                 ],
             }
 
-        except Exception as exc:
-            # Cleanup: destroy the container if post-create setup fails
-            await self.runtime.run("rm", "-f", name, timeout=15)
-            self.store.remove(name)
-            return self._wrap_result(
-                {
-                    "error": f"Container created but setup failed: {exc}",
-                    "cleanup": "Container was automatically removed",
-                }
-            )
+        except Exception:
+            # Exception messages may contain credentials/argv. Keep the known
+            # creation result, but claim removal only when the runtime confirms it.
+            failure = {
+                "error": "Container created but setup failed with an exception.",
+                "cleanup": "Container removal was not confirmed",
+            }
+            try:
+                cleanup = await self.runtime.run("rm", "-f", name, timeout=15)
+                if cleanup.returncode == 0:
+                    failure["cleanup"] = "Container was automatically removed"
+                    try:
+                        self.store.remove(name)
+                    except Exception:
+                        failure["metadata_cleanup_error"] = "Container metadata cleanup failed."
+                else:
+                    failure["cleanup_error"] = "Container cleanup failed."
+                    failure["cleanup_returncode"] = cleanup.returncode
+            except Exception:
+                failure["cleanup_error"] = (
+                    "Container cleanup raised an exception; removal was not confirmed."
+                )
+            return self._wrap_result(failure)
 
     async def _op_exec(self, inp: dict[str, Any]) -> dict[str, Any]:
         container = inp.get("container", "")
