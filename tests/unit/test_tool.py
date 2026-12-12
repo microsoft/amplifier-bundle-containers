@@ -444,7 +444,9 @@ async def test_create_setup_exception_reports_actual_cleanup(
     tool._preflight_passed = True
     secret = "setup-exception-sentinel"
     tool.store.save("test-setup-exception", {"container_id": "abc123"})
-    tool.provisioner.get_container_home = AsyncMock(
+    # Request this provisioning step explicitly; do not depend on ambient Git
+    # configuration causing the tool to discover a container home.
+    tool.provisioner.provision_config_files = AsyncMock(
         side_effect=RuntimeError(f"setup error containing prior argv TOKEN={secret}")
     )
     if cleanup_outcome == "metadata":
@@ -462,11 +464,14 @@ async def test_create_setup_exception_reports_actual_cleanup(
             "operation": "create",
             "name": "test-setup-exception",
             "mount_cwd": False,
+            "forward_git": False,
             "forward_gh": False,
             "env_passthrough": "none",
             "env": {"TOKEN": secret},
+            "config_files": {"/tmp/fixture.conf": "synthetic"},
         }
     )
+    tool.provisioner.provision_config_files.assert_awaited_once()
     assert result["error"] == "Container created but setup failed with an exception."
     assert secret not in str(result)
     tool.runtime.run.assert_any_await("rm", "-f", "test-setup-exception", timeout=15)
