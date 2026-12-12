@@ -119,16 +119,17 @@ class ComposeManager:
         self, compose_file: str, project_name: str, coordinator: Any, policy: Any
     ) -> ComposeResult:
         """Enforce optional policy even for direct execute, then run the checked plan."""
+        startup_attempted = False
         try:
             plan = await self.prepare(compose_file, project_name)
             rules = policy.compose_policy()
             identity = plan.identity(rules, coordinator.session_id)
             risks = policy.evaluate_compose(json.loads(plan.canonical))
-            approval = getattr(coordinator, "approval_system", None)
-            request = getattr(approval, "request_approval", None)
-            if not callable(request):
-                raise ComposePolicyError("Compose approval capability is unavailable.")
             if risks:
+                approval = getattr(coordinator, "approval_system", None)
+                request = getattr(approval, "request_approval", None)
+                if not callable(request):
+                    raise ComposePolicyError("Compose approval capability is unavailable.")
                 # No service names, paths, expanded values, or arbitrary config in prompts.
                 prompt = (
                     "Container Compose safety review required.\n"
@@ -189,6 +190,7 @@ class ComposeManager:
                     or plan.identity(policy.compose_policy(), coordinator.session_id) != identity
                 ):
                     raise ComposePolicyError("Compose execution context changed; retry review.")
+                startup_attempted = True
                 result = await self.runtime.run(
                     "compose", "-f", str(frozen), "-p", plan.project,
                     "--project-directory", plan.directory, *env_args, "up", "-d",
@@ -204,6 +206,12 @@ class ComposeManager:
             return ComposeResult(False, "", str(exc))
         except Exception:
             # Approval/adapter/resolution exceptions must fail closed without raw text.
+            if startup_attempted:
+                return ComposeResult(
+                    False, "",
+                    "Compose startup outcome is unknown after a runtime exception; "
+                    "inspect state before retrying.",
+                )
             return ComposeResult(
                 False, "", "Compose policy check or execution failed; inspect state."
             )

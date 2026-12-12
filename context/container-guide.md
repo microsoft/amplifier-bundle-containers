@@ -550,9 +550,10 @@ devices, host/shared namespaces, socket binds and additional security options
 can proceed when the coordinator's existing approval system returns `allow`.
 The host may satisfy this through its delegated authority; the tool does not
 require a separate human interaction or accept an input `approved` flag.
-Missing approval support, denial, adapter failure or an unpreservable normalized
-configuration stops before Compose startup. Benign plans do not prompt, though
-the approval capability must be present.
+For plans requiring review, missing approval support, denial or adapter failure
+stops before Compose startup. Benign normalized plans do not prompt and do not
+require an approval adapter; all plan-binding and roundtrip checks still apply.
+An unpreservable normalized configuration stops before startup in either case.
 
 Approval binds a digest of the effective plan, original source identity/base,
 runtime, working directory, process environment, dotenv inputs, policy and

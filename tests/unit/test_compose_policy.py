@@ -21,12 +21,24 @@ from amplifier_module_hooks_container_safety import (
     ContainerSafetyHooks,
     mount as mount_safety,
 )
-from amplifier_module_tool_containers import mount as mount_tool
+from amplifier_module_tool_containers import MetadataStore, mount as mount_tool
 from amplifier_module_tool_containers.compose import (
     COMPOSE_POLICY_CAPABILITY,
     ComposeManager,
 )
 from amplifier_module_tool_containers.runtime import CommandResult, ContainerRuntime
+
+
+@pytest.fixture(autouse=True)
+def synthetic_environment(monkeypatch, tmp_path):
+    """Never pass inherited credentials or user Docker configuration to a resolver."""
+    for name in tuple(os.environ):
+        monkeypatch.delenv(name)
+    home = tmp_path / "synthetic-home"
+    home.mkdir()
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent-compose-policy-test.sock")
 
 
 class Coordinator:
@@ -167,15 +179,16 @@ async def test_risk_denied_or_adapter_failure_never_up(mock_runtime, tmp_path, p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("risky", [False, True])
-async def test_missing_approval_fails_closed(mock_runtime, tmp_path, paired, risky):
+async def test_missing_approval_required_only_for_risks(mock_runtime, tmp_path, paired, risky):
     coordinator, _ = paired
     coordinator.approval_system = None
     source = write_source(tmp_path, privileged=risky)
     calls, _ = mock_engine(mock_runtime, source)
     result = await ComposeManager(mock_runtime).guarded_up(str(source), "test-stack", *paired)
-    assert not result.success
-    assert "approval capability" in result.stderr
-    assert not any("up" in args for args, _ in calls)
+    assert result.success is not risky
+    if risky:
+        assert "approval capability" in result.stderr
+    assert len([args for args, _ in calls if "up" in args]) == int(not risky)
 
 
 @pytest.mark.asyncio
@@ -275,6 +288,29 @@ async def test_cancellation_propagates_and_private_plan_is_removed(
         await ComposeManager(mock_runtime).guarded_up(str(source), "test-stack", *paired)
     assert all(not path.exists() for path in paths)
     assert len(paths) == int(stage == "up")
+
+
+@pytest.mark.asyncio
+async def test_up_exception_reports_unknown_outcome_without_exception_text(
+    mock_runtime, tmp_path, paired
+):
+    source = write_source(tmp_path)
+    calls, paths = mock_engine(mock_runtime, source)
+    base = mock_runtime.run.side_effect
+
+    async def raise_on_up(*args, **kwargs):
+        if "up" in args:
+            paths.append(Path(args[args.index("-f") + 1]))
+            raise OSError("runtime-credential-sentinel")
+        return await base(*args, **kwargs)
+
+    mock_runtime.run.side_effect = raise_on_up
+    result = await ComposeManager(mock_runtime).guarded_up(str(source), "test-stack", *paired)
+    assert not result.success
+    assert "unknown" in result.stderr
+    assert "before retrying" in result.stderr
+    assert "runtime-credential-sentinel" not in result.stderr
+    assert len(paths) == 1 and not paths[0].exists()
 
 
 @pytest.mark.asyncio
@@ -390,6 +426,78 @@ def compose_engine(monkeypatch):
 
     runtime.run = config_only
     return runtime, observed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("risky", [False, True])
+async def test_real_core_no_adapter_direct_execute(compose_engine, tmp_path, risky):
+    """A benign checked plan needs no approval system; risky plans still fail closed."""
+    from amplifier_core.coordinator import ModuleCoordinator
+    from amplifier_core.models import ToolResult
+
+    coordinator = ModuleCoordinator()
+    assert coordinator.approval_system is None
+    tool = await mount_tool(coordinator)
+    policy = await mount_safety(coordinator)
+    runtime, observed = compose_engine
+    tool.runtime = runtime
+    tool.provisioner.runtime = runtime
+    tool.provisioner.get_container_home = AsyncMock(return_value="/root")
+    tool.store = MetadataStore(base_dir=tmp_path / "metadata")
+    tool._preflight_passed = True
+    source = write_source(
+        tmp_path,
+        **({"privileged": True} if risky else {}),
+        read_only=True,
+        environment={"SETTING": "synthetic-value"},
+        ports=[{"target": 80, "published": "8080"}],
+        volumes=[{"type": "bind", "source": str(tmp_path / "data"), "target": "/data"}],
+    )
+    original = source.read_text()
+    manager = ComposeManager(runtime)
+    prepared = await manager.prepare(str(source), "test-stack")
+    expected = json.loads(prepared.canonical)
+    assert bool(policy.evaluate_compose(expected)) is risky
+    config_run = runtime.run
+    attempted = []
+    primary = []
+
+    async def only_config_is_real(*args, **kwargs):
+        if "config" in args:
+            return await config_run(*args, **kwargs)
+        if "up" in args:
+            frozen = Path(args[args.index("-f") + 1])
+            assert json.loads(frozen.read_text()) == expected
+            assert kwargs["env"] == dict(os.environ)
+            assert args[args.index("--project-directory") + 1] == str(tmp_path)
+            attempted.append(frozen)
+        elif args[0] == "run":
+            primary.append(args)
+            return CommandResult(0, "synthetic-id\n", "")
+        elif "ps" in args:
+            return CommandResult(0, '[{"Service":"app","State":"running"}]', "")
+        # Version/network detection and primary execution are mocked too.
+        return CommandResult(0, "", "")
+
+    runtime.run = only_config_is_real
+    result = await tool.execute({
+        "operation": "create", "name": "test-stack", "compose_file": str(source),
+        "mount_cwd": False, "forward_git": False, "forward_gh": False,
+        "forward_ssh": False, "dotfiles_skip": True, "env_passthrough": "none",
+    })
+    assert isinstance(result, ToolResult)
+    assert result.success is not risky
+    assert len(attempted) == len(primary) == int(not risky)
+    assert all(not path.exists() for path in attempted)
+    assert source.read_text() == original
+    assert all("config" in args for args, _ in observed)
+    if risky:
+        assert "approval capability is unavailable" in result.output
+        assert tool.store.load("test-stack") is None
+    else:
+        assert result.output["success"] is True
+        assert result.output["container"] == "test-stack"
+        assert tool.store.load("test-stack")["compose_file"] == str(source)
 
 
 @pytest.mark.asyncio
