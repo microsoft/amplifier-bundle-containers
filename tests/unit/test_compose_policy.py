@@ -194,6 +194,14 @@ async def test_benign_plan_and_x_anchors_run_without_approval_adapter(tmp_path: 
                 }
             },
         ),
+        (
+            "buildx_cwd_scheme_sensitive_path",
+            {"services": {"app": {"build": {"context": "cwd:///etc"}}}},
+        ),
+        (
+            "buildx_unknown_scheme_context",
+            {"services": {"app": {"build": {"context": "x://../../../../.ssh"}}}},
+        ),
     ],
 )
 def test_evaluate_compose_flags_elevated_settings_and_sensitive_host_files(case: str, plan: dict):

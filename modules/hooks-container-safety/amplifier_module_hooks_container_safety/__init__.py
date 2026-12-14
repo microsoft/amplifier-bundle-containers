@@ -36,7 +36,8 @@ sysctls tmpfs tty ulimits use_api_socket user userns_mode uts volumes volumes_fr
 working_dir
 """.split())
 
-_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_REMOTE_BUILD_SCHEME_RE = re.compile(r"^(?:https?|git|ssh|docker-image)://", re.IGNORECASE)
+_ANY_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
 _ELEVATED_SERVICE_KEYS = (
     "cgroup", "cgroup_parent", "credential_spec", "develop", "isolation",
@@ -85,9 +86,16 @@ class ContainerSafetyHooks:
     def _classify_host_path(
         self, raw_path: str, *, base_dir: str | None = None, allow_url: bool = False
     ) -> str | None:
-        """Classify a host path reference as socket, ssh, or sensitive system path."""
-        if not raw_path or (allow_url and _URL_SCHEME_RE.match(raw_path)):
+        """Classify a host path reference as socket, ssh, sensitive system path, or unknown scheme."""
+        if not raw_path:
             return None
+        if allow_url:
+            if _REMOTE_BUILD_SCHEME_RE.match(raw_path):
+                return None
+            if raw_path.lower().startswith("cwd://"):
+                raw_path = raw_path[6:]
+            elif _ANY_SCHEME_RE.match(raw_path):
+                return "unrecognized_scheme"
         expanded = os.path.expanduser(raw_path)
         if base_dir and not os.path.isabs(expanded):
             expanded = os.path.join(base_dir, expanded)
@@ -206,8 +214,9 @@ class ContainerSafetyHooks:
                 if isinstance(ctx_val, str):
                     if kind := self._classify_host_path(ctx_val, base_dir=base_dir, allow_url=True):
                         risks.append(f"service '{svc_name}': {kind} build context '{ctx_val}'")
-                    if not _URL_SCHEME_RE.match(ctx_val):
-                        expanded_ctx = os.path.expanduser(ctx_val)
+                    if not _REMOTE_BUILD_SCHEME_RE.match(ctx_val):
+                        local_ctx = ctx_val[6:] if ctx_val.lower().startswith("cwd://") else ctx_val
+                        expanded_ctx = os.path.expanduser(local_ctx)
                         ctx_base = (
                             expanded_ctx
                             if os.path.isabs(expanded_ctx) or not base_dir
