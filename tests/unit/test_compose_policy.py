@@ -218,6 +218,32 @@ async def test_benign_plan_and_x_anchors_run_without_approval_adapter(tmp_path: 
             "buildx_cwd_dockerfile",
             {"services": {"app": {"build": {"context": "/home/dev/project", "dockerfile": "cwd:///etc/hostname"}}}},
         ),
+        (
+            "lexical_dotdot_symlink_bind_collapse",
+            {
+                "services": {
+                    "app": {
+                        "image": "alpine",
+                        "volumes": [{"type": "bind", "source": "/bin/../etc", "target": "/mnt/etc"}],
+                    }
+                }
+            },
+        ),
+        (
+            "lexical_dotdot_symlink_secret_file",
+            {
+                "services": {"app": {"image": "alpine"}},
+                "secrets": {"s": {"file": "/bin/../etc/shadow"}},
+            },
+        ),
+        (
+            "buildx_hcl_dollar_interpolation",
+            {"services": {"app": {"build": {"context": '/home/dev/project/${".ss"}h'}}}},
+        ),
+        (
+            "buildx_hcl_percent_directive",
+            {"services": {"app": {"build": {"context": "/home/dev/project/%{ if true }.ss%{ endif }h"}}}},
+        ),
     ],
 )
 def test_evaluate_compose_flags_elevated_settings_and_sensitive_host_files(case: str, plan: dict):

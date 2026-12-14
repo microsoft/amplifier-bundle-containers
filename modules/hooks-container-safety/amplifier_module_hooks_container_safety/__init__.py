@@ -46,6 +46,19 @@ _ELEVATED_SERVICE_KEYS = (
     "volumes_from", "storage_opt", "label_file", "oom_kill_disable",
 )
 
+def _has_bake_interpolation(value: Any) -> bool:
+    """Return True if a build configuration contains buildx HCL interpolation tokens."""
+    if isinstance(value, str):
+        return "${" in value or "%{" in value
+    if isinstance(value, dict):
+        return any(
+            _has_bake_interpolation(k) or _has_bake_interpolation(v) for k, v in value.items()
+        )
+    if isinstance(value, list):
+        return any(_has_bake_interpolation(item) for item in value)
+    return False
+
+
 # Paths that require approval when used as bind mount sources
 DEFAULT_SENSITIVE_PREFIXES = (
     "/",
@@ -131,14 +144,22 @@ class ContainerSafetyHooks:
             if not allowed_re.match(candidate):
                 return "unrecognized_scheme"
             # Do not return early: buildx can fall back to interpreting URL-like strings locally.
-        expanded = os.path.expanduser(candidate)
-        if os.path.isabs(expanded):
-            return self._classify_resolved_path(os.path.realpath(expanded))
+        # Check both literal and ~-expanded forms, and both realpath(p) and
+        # realpath(normpath(p)) to match engines that lexically collapse '..'
+        # before resolving symlinks (e.g. /bin/../etc on merged-/usr Linux).
+        forms = {candidate, os.path.expanduser(candidate)}
         bases = [b for b in (base_dir, cwd) if b] or [None]
-        for base in bases:
-            joined = os.path.join(base, expanded) if base else expanded
-            if kind := self._classify_resolved_path(os.path.realpath(joined)):
-                return kind
+        for form in forms:
+            targets = [form] if os.path.isabs(form) else [
+                os.path.join(base, form) if base else form for base in bases
+            ]
+            for target in targets:
+                for resolved in (
+                    os.path.realpath(target),
+                    os.path.realpath(os.path.normpath(target)),
+                ):
+                    if kind := self._classify_resolved_path(resolved):
+                        return kind
         return None
 
     def evaluate_compose(
@@ -221,6 +242,8 @@ class ContainerSafetyHooks:
                     risks.append(f"service '{svc_name}': unrecognized mount type '{vtype}'")
 
             build = service.get("build")
+            if build and _has_bake_interpolation(build):
+                risks.append(f"service '{svc_name}': build contains template interpolation")
             if isinstance(build, str):
                 if kind := self._classify_host_path(
                     build, base_dir=base_dir, cwd=cwd, allow_url=True
