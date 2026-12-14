@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import shutil
-import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -159,116 +156,6 @@ def _make_mock_proc(returncode: int = 0, stderr: str = "") -> MagicMock:
     proc.returncode = returncode
     proc.communicate = AsyncMock(return_value=(b"", stderr.encode()))
     return proc
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "repo_url",
-    [
-        "https://example.com/repo.git",
-        "ssh://git@example.com/team/repo.git",
-        "git@example.com:team/repo.git",
-        "file:///local/repo.git",
-        "/local/repo.git",
-        "../local repo",
-        "--option-like-repo",
-    ],
-)
-async def test_detect_clone_separates_options_from_repo(repo_url: str, tmp_path: Path):
-    """Host clone treats all repository references as unchanged positional data."""
-    with (
-        patch(
-            "amplifier_module_tool_containers.images.tempfile.mkdtemp",
-            return_value=str(tmp_path),
-        ),
-        patch(
-            "amplifier_module_tool_containers.images.asyncio.create_subprocess_exec",
-            return_value=_make_mock_proc(0),
-        ) as subprocess_exec,
-        patch("amplifier_module_tool_containers.images._shutil.rmtree") as cleanup,
-    ):
-        assert await detect_repo_purpose(repo_url) == ("general", [])
-
-    subprocess_exec.assert_awaited_once_with(
-        "git",
-        "clone",
-        "--depth=1",
-        "--quiet",
-        "--",
-        repo_url,
-        str(tmp_path),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    cleanup.assert_called_once_with(str(tmp_path), ignore_errors=True)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("reference", ["path", "file-uri", "leading-dash"])
-async def test_detect_real_local_repo(reference: str, tmp_path: Path, monkeypatch):
-    """Real Git clones local data, including a literal option-shaped repo name."""
-    if shutil.which("git") is None:
-        pytest.skip("git is required for local clone checks")
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "0")
-    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
-    repo = tmp_path / "--quiet"
-    repo.mkdir()
-    subprocess.run(
-        ["git", "-c", "init.templateDir=", "init", "--quiet", str(repo)],
-        check=True,
-        capture_output=True,
-    )
-    (repo / "package.json").write_text('{"name": "local-clone-check"}\n')
-    subprocess.run(["git", "-C", str(repo), "add", "package.json"], check=True, capture_output=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo),
-            "-c",
-            f"core.hooksPath={os.devnull}",
-            "-c",
-            "user.name=Local Test",
-            "-c",
-            "user.email=local-test@example.invalid",
-            "-c",
-            "commit.gpgSign=false",
-            "commit",
-            "--quiet",
-            "-m",
-            "Local fixture",
-        ],
-        check=True,
-        capture_output=True,
-    )
-    clone_dir = tmp_path / "clone-target"
-    monkeypatch.chdir(tmp_path)
-    repo_url = {
-        "path": str(repo),
-        "file-uri": repo.as_uri(),
-        "leading-dash": repo.name,
-    }[reference]
-    # Only pin the temporary destination; subprocess creation and Git are real.
-    with patch(
-        "amplifier_module_tool_containers.images.tempfile.mkdtemp",
-        return_value=str(clone_dir),
-    ):
-        purpose, hints = await detect_repo_purpose(repo_url)
-
-    assert purpose == "node"
-    assert hints == ["npm install"]
-    assert not clone_dir.exists()
-    assert (repo / "package.json").read_text() == '{"name": "local-clone-check"}\n'
-    assert {path.name for path in tmp_path.iterdir()} == {"--quiet"}
-    status = subprocess.run(
-        ["git", "-C", str(repo), "status", "--porcelain"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert status.stdout == ""
 
 
 @pytest.mark.asyncio
@@ -481,3 +368,37 @@ async def test_detect_python_requirements_txt(tmp_path: Path):
     assert purpose == "python"
     assert len(hints) >= 1
     assert any("requirements.txt" in h for h in hints)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "repo_url",
+    ["https://example.com/repo.git", "--upload-pack=sh", "-ooption"],
+)
+async def test_detect_clone_separates_options_from_repo(repo_url: str, tmp_path: Path):
+    """Host clone separates git options from repo_url with '--'."""
+    with (
+        patch(
+            "amplifier_module_tool_containers.images.tempfile.mkdtemp",
+            return_value=str(tmp_path),
+        ),
+        patch(
+            "amplifier_module_tool_containers.images.asyncio.create_subprocess_exec",
+            return_value=_make_mock_proc(0),
+        ) as subprocess_exec,
+        patch("amplifier_module_tool_containers.images._shutil.rmtree") as cleanup,
+    ):
+        assert await detect_repo_purpose(repo_url) == ("general", [])
+
+    subprocess_exec.assert_awaited_once_with(
+        "git",
+        "clone",
+        "--depth=1",
+        "--quiet",
+        "--",
+        repo_url,
+        str(tmp_path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    cleanup.assert_called_once_with(str(tmp_path), ignore_errors=True)

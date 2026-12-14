@@ -534,44 +534,19 @@ The tool:
 
 ### Optional Compose safety boundary
 
-Use matching revisions of **tool-containers and hooks-container-safety** to
-enable Compose review. The hook registers `containers.compose_policy.v1`; the
-tool queries it inside create, including direct `execute()` calls. Installing
-only the plain tool retains the legacy, unprotected Compose behavior. The hook's
-ordinary top-level mount policy is unchanged.
-Compose inspection additionally recognizes sensitive-system-path descendants,
-socket files and runtime socket directories; ordinary project binds under a
-user home retain their existing treatment.
+When **hooks-container-safety** is mounted alongside **tool-containers**, it
+registers `containers.compose_policy.v1` and Compose startup resolves the
+effective configuration once via `compose config --format json` before starting.
 
-With this pair enabled, both inline and file inputs are resolved by the actual
-Compose `config --format json` command. Unknown settings and elevated privileges
-require review, not a blanket ban. Privileged services, added capabilities,
-devices, host/shared namespaces, socket binds and additional security options
-can proceed when the coordinator's existing approval system returns `allow`.
-The host may satisfy this through its delegated authority; the tool does not
-require a separate human interaction or accept an input `approved` flag.
-For plans requiring review, missing approval support, denial or adapter failure
-stops before Compose startup. Benign normalized plans do not prompt and do not
-require an approval adapter; all plan-binding and roundtrip checks still apply.
-An unpreservable normalized configuration stops before startup in either case.
-
-Approval binds a digest of the effective plan, original source identity/base,
-runtime, working directory, process environment, dotenv inputs, policy and
-session. The tool re-resolves after approval and rejects changes. It then checks
-that a private mode-0600 JSON plan roundtrips through the engine without changing
-settings, and starts that plan with the same project directory and captured
-environment/dotenv files. Expanded configuration is never placed in approval
-prompts or returned errors. Temporary prepared files are removed on completion
-or cancellation. File input is not overwritten; inline input keeps its existing
-host-temporary-file-relative base directory.
-
-This binds **execution settings, not all external data bytes**. Bind contents,
-config/secret file contents, Dockerfiles/build contexts, external resources,
-image tags and client/daemon configuration remain mutable references. Review
-does not attest to their contents or isolate an approved privileged workload.
-Existing sibling accounting/cleanup limitations are not changed here.
-Engines that cannot normalize or faithfully roundtrip a configuration are
-rejected by the optional boundary rather than silently falling back to raw YAML.
+- **Risk review:** Privileged services, added capabilities, devices, host/shared
+  namespaces, custom security options, external resources, and sensitive/socket/SSH
+  host paths (across bind mounts, `secrets.file`, `configs.file`, and `build`
+  contexts/Dockerfiles) prompt via `coordinator.approval_system.request_approval`
+  with a readable non-secret risk summary. Benign plans (including `x-*` anchors)
+  run without prompting.
+- **Frozen plan execution:** `compose up -d` runs from a private mode-0600 JSON
+  snapshot of the evaluated plan with captured env/dotenv files. External file
+  bytes and image/build contents remain mutable host references.
 
 ### Manual Translation (For Fine-Grained Control)
 

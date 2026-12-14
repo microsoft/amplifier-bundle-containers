@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -555,7 +556,7 @@ class ContainersTool:
         compose_network: str | None = None
 
         if compose_content and compose_file_path:
-            return self._wrap_result({"error": "Provide compose_content OR compose_file, not both"})
+            return {"error": "Provide compose_content OR compose_file, not both"}
 
         if compose_content or compose_file_path:
             from .compose import ComposeManager
@@ -564,9 +565,7 @@ class ContainersTool:
 
             # Check compose is available
             if not await compose_mgr.detect_compose():
-                return self._wrap_result(
-                    {"error": "docker compose not available. Install the compose plugin."}
-                )
+                return {"error": "docker compose not available. Install the compose plugin."}
 
             # We need a name for the compose project; resolve early
             import uuid as _compose_uuid
@@ -646,7 +645,7 @@ class ContainersTool:
             user_setup = inp.get("setup_commands", [])
             inp["setup_commands"] = (
                 [
-                    f"git clone {repo_url} /workspace/repo",
+                    f"git clone -- {shlex.quote(repo_url)} /workspace/repo",
                 ]
                 + [f"cd /workspace/repo && {hint}" for hint in setup_hints]
                 + user_setup
@@ -803,45 +802,57 @@ class ContainersTool:
             for index in env_arg_indices:
                 key = diagnostic_args[index].partition("=")[0]
                 diagnostic_args[index] = f"{key}=[REDACTED]"
-            failure: dict[str, Any] = {
-                "error": (
-                    "Container creation outcome is unknown after a runtime exception. "
-                    "Inspect the named container before retrying."
-                ),
-                "command_hint": f"{runtime_name or 'docker/podman'} {' '.join(diagnostic_args)}",
+            hint = f"{runtime_name or 'docker/podman'} {' '.join(diagnostic_args)}"
+            if result is None or result.returncode == -1:
+                failure: dict[str, Any] = {
+                    "error": (
+                        "Container creation outcome is unknown after a runtime timeout or "
+                        "exception. Inspect the named container before retrying."
+                    ),
+                    "command_hint": hint,
+                }
+                if result is not None:
+                    failure["returncode"] = result.returncode
+                return failure
+
+            # Redact secret-like or long (>=8 chars) env values from stderr without
+            # garbling diagnostics on short non-secret flags like "1" or "0".
+            secret_key_re = re.compile(
+                r"(TOKEN|SECRET|KEY|PASS|AUTH|CRED|COOKIE|SESSION|CERT|PRIVATE)", re.IGNORECASE
+            )
+            sensitive_values = sorted(
+                {
+                    str(value)
+                    for key, value in env_vars.items()
+                    if len(str(value)) >= 8 or (len(str(value)) >= 4 and secret_key_re.search(key))
+                },
+                key=len,
+                reverse=True,
+            )
+            env_pattern = (
+                re.compile("|".join(re.escape(v) for v in sensitive_values))
+                if sensitive_values
+                else None
+            )
+
+            def redact(text: str) -> str:
+                return (env_pattern.sub("[REDACTED]", text) if env_pattern else text).strip()
+
+            failure = {
+                "error": f"Failed to create container: {redact(result.stderr)}",
+                "command_hint": hint,
+                "returncode": result.returncode,
             }
-            if result is not None:
-                env_values = sorted(
-                    {str(value) for value in env_vars.values()} - {""}, key=len, reverse=True
+            try:
+                cleanup = await self.runtime.run("rm", "-f", name, timeout=10)
+                if cleanup.returncode != 0:
+                    failure["cleanup_error"] = f"Container cleanup failed: {redact(cleanup.stderr)}"
+                    failure["cleanup_returncode"] = cleanup.returncode
+            except Exception:
+                failure["cleanup_error"] = (
+                    "Container cleanup raised an exception; removal was not confirmed."
                 )
-                env_pattern = (
-                    re.compile("|".join(re.escape(value) for value in env_values))
-                    if env_values
-                    else None
-                )
-
-                def redact(text: str) -> str:
-                    # Include even short ordinary values, despite lost numeric
-                    # detail in stderr. Keep the runtime return code separately.
-                    return (
-                        env_pattern.sub("[REDACTED]", text) if env_pattern else text
-                    ).strip()
-
-                failure["error"] = f"Failed to create container: {redact(result.stderr)}"
-                failure["returncode"] = result.returncode
-                # Preserve the primary failure if best-effort cleanup fails too.
-                try:
-                    cleanup = await self.runtime.run("rm", "-f", name, timeout=10)
-                    if cleanup.returncode != 0:
-                        failure["cleanup_error"] = (
-                            f"Container cleanup failed: {redact(cleanup.stderr)}"
-                        )
-                        failure["cleanup_returncode"] = cleanup.returncode
-                except Exception:
-                    failure["cleanup_error"] = (
-                        "Container cleanup raised an exception; removal was not confirmed."
-                    )
-            return self._wrap_result(failure)
+            return failure
 
         container_id = result.stdout.strip()[:12]
 
@@ -1101,7 +1112,7 @@ class ContainersTool:
                 failure["cleanup_error"] = (
                     "Container cleanup raised an exception; removal was not confirmed."
                 )
-            return self._wrap_result(failure)
+            return failure
 
     async def _op_exec(self, inp: dict[str, Any]) -> dict[str, Any]:
         container = inp.get("container", "")

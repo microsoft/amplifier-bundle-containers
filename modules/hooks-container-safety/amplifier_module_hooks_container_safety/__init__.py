@@ -20,22 +20,11 @@ logger = logging.getLogger(__name__)
 
 COMPOSE_POLICY_CAPABILITY = "containers.compose_policy.v1"
 
-# Fields with understood semantics. New engine fields require review, not a
-# silent safe classification. Values/names are never copied into risk summaries.
-COMPOSE_SERVICE_FIELDS = set("""
-attach annotations blkio_config build cap_add cap_drop cgroup cgroup_parent
-command configs container_name cpu_count cpu_percent cpu_period cpu_quota cpu_rt_period
-cpu_rt_runtime cpu_shares cpus cpuset credential_spec depends_on deploy develop
-device_cgroup_rules devices dns dns_opt dns_search domainname entrypoint environment
-expose extra_hosts gpus group_add healthcheck hostname image init ipc isolation labels
-label_file links logging mac_address mem_limit mem_reservation mem_swappiness memswap_limit
-network_mode networks oom_kill_disable oom_score_adj pid pids_limit platform ports
-post_start pre_stop privileged profiles pull_policy read_only restart runtime scale
-secrets security_opt shm_size stdin_open stop_grace_period stop_signal storage_opt
-sysctls tmpfs tty ulimits use_api_socket user userns_mode uts volumes volumes_from
-working_dir
-""".split())
-
+_ELEVATED_SERVICE_KEYS = (
+    "cgroup", "cgroup_parent", "credential_spec", "develop", "isolation",
+    "post_start", "pre_stop", "runtime", "sysctls", "use_api_socket",
+    "volumes_from", "storage_opt", "label_file", "oom_kill_disable",
+)
 
 # Paths that require approval when used as bind mount sources
 DEFAULT_SENSITIVE_PREFIXES = (
@@ -75,150 +64,167 @@ class ContainerSafetyHooks:
         self.auto_cleanup = self.config.get("auto_cleanup_on_session_end", True)
         self._session_containers: list[str] = []
 
-    def compose_policy(self) -> dict[str, Any]:
-        """Serializable identity of the effective policy, bound into plan approval."""
-        return {
-            "version": 1,
-            "require_approval_for": sorted(self.require_approval),
-            "sensitive_mount_prefixes": list(self.sensitive_prefixes),
-        }
+    def _classify_host_path(self, raw_path: str, *, base_dir: str | None = None) -> str | None:
+        """Classify a host path reference as socket, ssh, or sensitive system path."""
+        if not raw_path or "://" in raw_path:
+            return None
+        expanded = os.path.expanduser(raw_path)
+        if base_dir and not os.path.isabs(expanded):
+            expanded = os.path.join(base_dir, expanded)
+        resolved = os.path.realpath(expanded)
+        try:
+            is_socket = stat.S_ISSOCK(os.stat(resolved).st_mode)
+        except OSError:
+            is_socket = False
+        if (
+            is_socket
+            or resolved.endswith((".sock", ".socket"))
+            or resolved == "/run"
+            or resolved.startswith("/run/")
+        ):
+            return "socket"
+        if "ssh_forwarding" in self.require_approval and ".ssh" in resolved.split("/"):
+            return "ssh"
+        if "sensitive_mounts" in self.require_approval and (
+            self._is_sensitive_path(resolved)
+            or any(
+                resolved.startswith(prefix.rstrip("/") + "/")
+                for prefix in self.sensitive_prefixes
+                if prefix.rstrip("/") not in ("", "/home")
+            )
+        ):
+            return "sensitive"
+        return None
 
-    def evaluate_compose(self, data: dict[str, Any]) -> list[str]:
-        """Classify the engine-resolved plan; no raw config in returned categories."""
-        risks: set[str] = set()
-        if set(data) - {"name", "services", "networks", "volumes", "configs", "secrets"}:
-            risks.add("unrecognized_configuration")
-        for service in data["services"].values():
-            if set(service) - COMPOSE_SERVICE_FIELDS:
-                risks.add("unrecognized_service_settings")
+    def evaluate_compose(
+        self, data: dict[str, Any], *, base_dir: str | None = None
+    ) -> list[str]:
+        """Return readable, non-secret risk summaries for an engine-resolved Compose plan."""
+        risks: list[str] = []
+        unknown_top = sorted(
+            k for k in data
+            if k not in {"name", "services", "networks", "volumes", "configs", "secrets"}
+            and not k.startswith("x-")
+        )
+        if unknown_top:
+            risks.append(f"unrecognized top-level sections: {', '.join(unknown_top)}")
+
+        for svc_name, service in data["services"].items():
+            if not isinstance(service, dict):
+                risks.append(f"service '{svc_name}': invalid configuration")
+                continue
             if service.get("privileged"):
-                risks.add("privileged")
+                risks.append(f"service '{svc_name}': privileged mode")
             if service.get("cap_add"):
-                risks.add("added_capabilities")
+                risks.append(f"service '{svc_name}': added capabilities")
+            deploy_devices = (
+                service.get("deploy", {}).get("resources", {}).get("reservations", {}).get("devices")
+            )
             if (
-                service.get("devices") or service.get("device_cgroup_rules")
+                service.get("devices")
+                or service.get("device_cgroup_rules")
                 or service.get("blkio_config")
+                or deploy_devices
             ):
-                risks.add("devices")
+                risks.append(f"service '{svc_name}': host device access")
             if any(service.get(key) == "host" for key in ("pid", "ipc", "uts", "userns_mode")):
-                risks.add("host_namespaces")
+                risks.append(f"service '{svc_name}': host namespace sharing")
             if service.get("network_mode") == "host" and "host_network" in self.require_approval:
-                risks.add("host_network")
+                risks.append(f"service '{svc_name}': host network mode")
             if (
                 str(service.get("network_mode", "")).startswith(("container:", "service:"))
                 or service.get("pid") not in (None, "", "private")
                 or service.get("ipc") not in (None, "", "private", "shareable")
             ):
-                risks.add("shared_namespaces")
+                risks.append(f"service '{svc_name}': shared namespaces")
             if service.get("gpus") and "gpu_access" in self.require_approval:
-                risks.add("gpu_access")
-            # Security-related constructs whose full semantics aren't classified
-            # here stay usable through explicit host approval.
-            for key in (
-                "cgroup", "cgroup_parent", "credential_spec", "develop", "isolation",
-                "post_start", "pre_stop", "runtime", "sysctls", "use_api_socket",
-                "volumes_from", "storage_opt", "label_file", "oom_kill_disable",
-            ):
-                if service.get(key):
-                    risks.add("additional_security_settings")
+                risks.append(f"service '{svc_name}': GPU access")
+            elevated = [k for k in _ELEVATED_SERVICE_KEYS if service.get(k)]
+            if elevated:
+                risks.append(f"service '{svc_name}': elevated settings ({', '.join(elevated)})")
             if any(
                 opt not in ("no-new-privileges", "no-new-privileges:true")
                 for opt in service.get("security_opt", [])
             ):
-                risks.add("security_options")
+                risks.append(f"service '{svc_name}': custom security_opt")
+
             for volume in service.get("volumes", []):
-                if set(volume) - {
-                    "type", "source", "target", "read_only", "bind", "volume", "tmpfs", "consistency",
-                }:
-                    risks.add("unrecognized_mount_settings")
-                if volume.get("type") == "bind":
+                vtype = volume.get("type")
+                if vtype == "bind":
                     bind = volume.get("bind", {})
-                    if (
-                        set(bind) - {"create_host_path", "propagation", "selinux"}
-                        or bind.get("propagation") not in (None, "", "rprivate")
-                        or bind.get("selinux")
-                    ):
-                        risks.add("bind_permissions")
-                    source = os.path.realpath(volume.get("source", ""))
+                    if bind.get("propagation") not in (None, "", "rprivate") or bind.get("selinux"):
+                        risks.append(f"service '{svc_name}': custom bind propagation/selinux")
+                    source = volume.get("source", "")
                     target = volume.get("target", "")
-                    try:
-                        socket_source = stat.S_ISSOCK(os.stat(source).st_mode)
-                    except OSError:
-                        socket_source = False  # May be a not-yet-created bind directory.
-                    if (
-                        socket_source or source.endswith((".sock", ".socket"))
-                        or target.endswith((".sock", ".socket"))
-                        or source == "/run" or source.startswith("/run/")
-                    ):
-                        risks.add("socket_binds")
-                    if (
-                        "sensitive_mounts" in self.require_approval
-                        and (
-                            self._is_sensitive_path(source)
-                            or any(
-                                source.startswith(prefix.rstrip("/") + "/")
-                                for prefix in self.sensitive_prefixes
-                                if prefix.rstrip("/") not in ("", "/home")
-                            )
+                    kind = self._classify_host_path(source, base_dir=base_dir)
+                    if kind or target.endswith((".sock", ".socket")):
+                        risks.append(
+                            f"service '{svc_name}': {kind or 'socket'} bind mount '{source}'"
                         )
-                    ):
-                        risks.add("sensitive_mounts")
-                    if (
-                        "ssh_forwarding" in self.require_approval
-                        and ".ssh" in source.split("/")
-                    ):
-                        risks.add("ssh_forwarding")
-                elif volume.get("type") not in ("volume", "tmpfs"):
-                    risks.add("unrecognized_mount_type")
-            deploy = service.get("deploy", {})
-            if set(deploy) - {
-                "endpoint_mode", "labels", "mode", "placement", "replicas", "resources",
-                "restart_policy", "rollback_config", "update_config",
-            }:
-                risks.add("unrecognized_deployment_settings")
-            devices = deploy.get("resources", {}).get("reservations", {}).get("devices", [])
-            if devices:
-                risks.add("devices")
-            build = service.get("build", {})
-            if isinstance(build, dict) and (
-                set(build) - {
-                    "context", "dockerfile", "dockerfile_inline", "args", "additional_contexts",
-                    "cache_from", "cache_to", "extra_hosts", "isolation", "labels", "network",
-                    "no_cache", "platforms", "privileged", "pull", "secrets", "shm_size", "ssh",
-                    "tags", "target", "ulimits", "entitlements", "provenance", "sbom",
-                }
-                or any(build.get(key) for key in ("privileged", "entitlements", "ssh", "isolation"))
-                or build.get("network") == "host"
-            ):
-                risks.add("build_permissions")
-        for volume in data.get("volumes", {}).values():
-            if (
-                volume.get("driver_opts") or volume.get("driver") not in (None, "local")
-                or set(volume) - {"name", "driver", "driver_opts", "external", "labels"}
-            ):
-                risks.add("volume_driver_settings")
+                elif vtype not in ("volume", "tmpfs"):
+                    risks.append(f"service '{svc_name}': unrecognized mount type '{vtype}'")
+
+            build = service.get("build")
+            if isinstance(build, str):
+                if kind := self._classify_host_path(build, base_dir=base_dir):
+                    risks.append(f"service '{svc_name}': {kind} build context '{build}'")
+            elif isinstance(build, dict):
+                if (
+                    any(build.get(k) for k in ("privileged", "entitlements", "ssh", "isolation"))
+                    or build.get("network") == "host"
+                ):
+                    risks.append(f"service '{svc_name}': elevated build permissions")
+                build_paths: list[tuple[str, str]] = []
+                if isinstance(build.get("context"), str):
+                    build_paths.append(("build context", build["context"]))
+                if isinstance(build.get("dockerfile"), str):
+                    build_paths.append(("dockerfile", build["dockerfile"]))
+                extra_ctx = build.get("additional_contexts")
+                if isinstance(extra_ctx, dict):
+                    for val in extra_ctx.values():
+                        if isinstance(val, str):
+                            build_paths.append(("additional_context", val))
+                elif isinstance(extra_ctx, list):
+                    for item in extra_ctx:
+                        if isinstance(item, str) and "=" in item:
+                            build_paths.append(("additional_context", item.split("=", 1)[1]))
+                for label, bpath in build_paths:
+                    if kind := self._classify_host_path(bpath, base_dir=base_dir):
+                        risks.append(f"service '{svc_name}': {kind} {label} '{bpath}'")
+
+        for vol_name, volume in (data.get("volumes") or {}).items():
+            if not isinstance(volume, dict):
+                continue
+            if volume.get("driver_opts") or volume.get("driver") not in (None, "local"):
+                risks.append(f"volume '{vol_name}': custom driver settings")
             if volume.get("external"):
-                risks.add("external_resources")
-        for network in data.get("networks", {}).values():
-            ipam = network.get("ipam", {})
+                risks.append(f"volume '{vol_name}': external resource")
+        for net_name, network in (data.get("networks") or {}).items():
+            if not isinstance(network, dict):
+                continue
+            ipam = network.get("ipam") or {}
             if (
-                network.get("driver_opts") or network.get("driver") not in (None, "bridge")
+                network.get("driver_opts")
+                or network.get("driver") not in (None, "bridge")
                 or ipam.get("driver") not in (None, "default")
-                or set(ipam) - {"driver", "config", "options"}
                 or ipam.get("options")
-                or set(network) - {
-                    "name", "driver", "driver_opts", "external", "labels", "attachable",
-                    "enable_ipv4", "enable_ipv6", "internal", "ipam",
-                }
             ):
-                risks.add("network_driver_settings")
+                risks.append(f"network '{net_name}': custom driver settings")
             if network.get("external"):
-                risks.add("external_resources")
-        for kind in ("configs", "secrets"):
-            for resource in data.get(kind, {}).values():
-                if set(resource) - {"name", "file", "external", "environment", "content", "labels"}:
-                    risks.add("unrecognized_resource_settings")
-        return sorted(risks)
+                risks.append(f"network '{net_name}': external resource")
+        for res_kind in ("configs", "secrets"):
+            for res_name, resource in (data.get(res_kind) or {}).items():
+                if not isinstance(resource, dict):
+                    continue
+                file_path = resource.get("file")
+                if isinstance(file_path, str):
+                    if kind := self._classify_host_path(file_path, base_dir=base_dir):
+                        risks.append(
+                            f"{res_kind[:-1]} '{res_name}': {kind} host file '{file_path}'"
+                        )
+                if resource.get("external"):
+                    risks.append(f"{res_kind[:-1]} '{res_name}': external resource")
+        return sorted(set(risks))
 
     async def handle_tool_pre(self, event: str, data: dict[str, Any]) -> HookResult:
         """Inspect container tool calls and enforce policies."""

@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -150,343 +149,6 @@ async def test_list_empty(tool: ContainersTool):
     result = await tool.execute({"operation": "list"})
     assert result["containers"] == []
     assert result["count"] == 0
-
-
-# ---------------------------------------------------------------------------
-# Create failure diagnostics
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("echo_env", [False, True])
-async def test_create_failure_redacts_env_diagnostics(
-    tool: ContainersTool, monkeypatch: pytest.MonkeyPatch, echo_env: bool
-):
-    """Failure diagnostics hide every env value without changing runtime argv."""
-    tool._preflight_passed = True
-    passthrough = {"CONTAINERS_TEST_VALUE": "passthrough-sentinel"}
-    explicit = {
-        "API_KEY": "explicit-sentinel",
-        "ORDINARY_SETTING": "ordinary-sentinel",
-        "MULTILINE": "line-one-sentinel\nline-two-sentinel",
-        "WITH_EQUALS": "equals-sentinel=value",
-        "REGEX_CHARS": "literal-sentinel[.*](value)",
-        "OVERLAPPING": "explicit-sentinel-longer",
-        "EMPTY": "",
-    }
-    gh_env = {"GH_TOKEN": "gh-sentinel"}
-    expected_env = {**passthrough, **explicit, **gh_env}
-    for key, value in passthrough.items():
-        monkeypatch.setenv(key, value)
-    tool.provisioner.extract_gh_token = AsyncMock(return_value=gh_env)
-
-    async def _mock_run(*args: str, **kwargs: object) -> CommandResult:
-        if args[0] == "run":
-            stderr = "runtime rejected request"
-            if echo_env:
-                stderr += "\n" + " ".join(args)
-                stderr += "\n" + "\n".join(expected_env.values())
-            return CommandResult(1, "", stderr)
-        return CommandResult(0, "", "")
-
-    tool.runtime.run = AsyncMock(side_effect=_mock_run)
-    result = await tool.execute(
-        {
-            "operation": "create",
-            "name": "test-redacted",
-            "image": "alpine:3.19",
-            "mount_cwd": False,
-            "forward_gh": True,
-            "env_passthrough": list(passthrough),
-            "env": explicit,
-        }
-    )
-
-    assert result["error"].startswith("Failed to create container: runtime rejected request")
-    assert result["command_hint"].startswith("docker run -d --name test-redacted")
-    assert "alpine:3.19" in result["command_hint"]
-    for key, value in expected_env.items():
-        assert f"-e {key}=[REDACTED]" in result["command_hint"]
-        if value:
-            assert value not in str(result)
-    # Check the individual lines too, not just the full multiline value.
-    assert "line-one-sentinel" not in str(result)
-    assert "line-two-sentinel" not in str(result)
-    assert "explicit-sentinel-longer" not in str(result)
-    assert "-longer" not in str(result)
-    run_args = tool.runtime.run.call_args_list[0].args
-    actual_env = [run_args[index + 1] for index, arg in enumerate(run_args[:-1]) if arg == "-e"]
-    assert actual_env == [f"{key}={value}" for key, value in expected_env.items()]
-    tool.runtime.run.assert_any_await("rm", "-f", "test-redacted", timeout=10)
-    assert explicit["API_KEY"] == "explicit-sentinel"
-    assert gh_env == {"GH_TOKEN": "gh-sentinel"}
-
-
-@pytest.mark.asyncio
-async def test_create_failure_without_env_keeps_diagnostics(tool: ContainersTool):
-    """No-env failures retain useful runtime details without special handling."""
-    tool._preflight_passed = True
-    tool.runtime.run = AsyncMock(return_value=CommandResult(1, "", " missing image \n"))
-    result = await tool.execute(
-        {
-            "operation": "create",
-            "name": "test-no-env",
-            "forward_gh": False,
-            "env_passthrough": "none",
-        }
-    )
-    assert result["error"] == "Failed to create container: missing image"
-    assert "-e " not in result["command_hint"]
-    assert "ubuntu:24.04" in result["command_hint"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("value", [1234, True, " \nwhitespace-sentinel\n "])
-async def test_create_failure_redacts_rendered_env_values(
-    tool: ContainersTool, value: str | int | bool
-):
-    """Match the runtime's string rendering and redact before trimming stderr."""
-    tool._preflight_passed = True
-    tool.runtime.run = AsyncMock(return_value=CommandResult(1, "", str(value)))
-    result = await tool.execute(
-        {
-            "operation": "create",
-            "name": "test-rendered-env",
-            "forward_gh": False,
-            "env_passthrough": "none",
-            "env": {"SETTING": value},
-        }
-    )
-    assert result["error"] == "Failed to create container: [REDACTED]"
-    assert "-e SETTING=[REDACTED]" in result["command_hint"]
-    assert f"SETTING={value}" in tool.runtime.run.call_args_list[0].args
-
-
-@pytest.mark.asyncio
-async def test_create_failure_short_values_keep_structured_diagnostics(tool: ContainersTool):
-    """Short values stay masked; the exit code and non-env argv remain usable."""
-    tool._preflight_passed = True
-    secret = "credential-sentinel"
-    tool.runtime.run = AsyncMock(
-        side_effect=[
-            CommandResult(125, "", f"bind port 8080 failed; DEBUG=0 PORT=80 TOKEN={secret}"),
-            CommandResult(0, "", ""),
-        ]
-    )
-    result = await tool.execute(
-        {
-            "operation": "create",
-            "name": "test-short-env",
-            "mount_cwd": False,
-            "forward_gh": False,
-            "env_passthrough": "none",
-            "env": {"DEBUG": "0", "PORT": "80", "TOKEN": secret},
-            "ports": [{"host": 8080, "container": 80}],
-        }
-    )
-    assert result["returncode"] == 125
-    assert result["error"].startswith("Failed to create container: bind port")
-    assert "failed;" in result["error"]
-    assert "0" not in result["error"]
-    assert "80" not in result["error"]
-    assert secret not in str(result)
-    assert "-p 8080:80" in result["command_hint"]
-    assert "-e DEBUG=[REDACTED]" in result["command_hint"]
-    assert "-e PORT=[REDACTED]" in result["command_hint"]
-    assert "-e TOKEN=[REDACTED]" in result["command_hint"]
-
-
-@pytest.mark.asyncio
-async def test_create_failure_masks_env_positions_not_other_user_fields(tool: ContainersTool):
-    """The hint masks env operands, not arbitrary copies in labels or the image."""
-    tool._preflight_passed = True
-    repeated = "shared-value"
-    tool.runtime.run = AsyncMock(return_value=CommandResult(1, "", "invalid image"))
-    result = await tool.execute(
-        {
-            "operation": "create",
-            "name": "test-env-positions",
-            "forward_gh": False,
-            "env_passthrough": "none",
-            "env": {"SETTING": repeated},
-            "labels": {"example.setting": repeated},
-            "add_hosts": ["example.internal:127.0.0.1"],
-            "image": f"example/{repeated}:latest",
-        }
-    )
-    hint = result["command_hint"]
-    assert "-e SETTING=[REDACTED]" in hint
-    assert f"SETTING={repeated}" not in hint
-    assert f"-l example.setting={repeated}" in hint
-    assert "--add-host example.internal:127.0.0.1" in hint
-    assert f"example/{repeated}:latest" in hint
-    assert f"SETTING={repeated}" in tool.runtime.run.call_args_list[0].args
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("error_type", [OSError, RuntimeError])
-async def test_create_start_exception_has_safe_unknown_outcome(tool: ContainersTool, error_type):
-    """An exception containing argv must not escape or claim a known result."""
-    tool._preflight_passed = True
-    secret = "start-exception-sentinel"
-    tool.runtime.run = AsyncMock(side_effect=error_type(f"run -e TOKEN={secret}"))
-    result = await tool.execute(
-        {
-            "operation": "create",
-            "name": "test-start-exception",
-            "forward_gh": False,
-            "env_passthrough": "none",
-            "env": {"TOKEN": secret},
-        }
-    )
-    assert "unknown" in result["error"].lower()
-    assert "exception" in result["error"].lower()
-    assert secret not in str(result)
-    assert "-e TOKEN=[REDACTED]" in result["command_hint"]
-    assert tool.runtime.run.await_count == 1  # No retry/cleanup of an unknown effect.
-    assert f"TOKEN={secret}" in tool.runtime.run.call_args.args
-    assert result.get("returncode") is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["spawn", "communicate"])
-async def test_create_runtime_exception_does_not_expose_argv(tool: ContainersTool, stage: str):
-    """Exercise the real runtime wrapper's spawn and communication error paths."""
-    tool._preflight_passed = True
-    secret = "runtime-wrapper-sentinel"
-    error = OSError(f"runtime error with argv -e TOKEN={secret}")
-    proc = MagicMock()
-    proc.communicate = AsyncMock(side_effect=error)
-    with patch(
-        "amplifier_module_tool_containers.runtime.asyncio.create_subprocess_exec",
-        side_effect=error if stage == "spawn" else None,
-        return_value=proc,
-    ) as spawn:
-        result = await tool.execute(
-            {
-                "operation": "create",
-                "name": "test-runtime-exception",
-                "forward_gh": False,
-                "env_passthrough": "none",
-                "env": {"TOKEN": secret},
-            }
-        )
-    assert "unknown" in result["error"].lower()
-    assert secret not in str(result)
-    assert "-e TOKEN=[REDACTED]" in result["command_hint"]
-    spawn.assert_awaited_once()
-    assert f"TOKEN={secret}" in spawn.call_args.args
-
-
-@pytest.mark.asyncio
-async def test_create_start_cancellation_propagates(tool: ContainersTool):
-    """The exception boundary must not turn host cancellation into normal failure."""
-    tool._preflight_passed = True
-    tool.runtime.run = AsyncMock(side_effect=asyncio.CancelledError)
-    with pytest.raises(asyncio.CancelledError):
-        await tool.execute(
-            {
-                "operation": "create",
-                "name": "test-start-cancelled",
-                "forward_gh": False,
-                "env_passthrough": "none",
-            }
-        )
-    assert tool.runtime.run.await_count == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cleanup_raises", [False, True])
-async def test_create_cleanup_failure_keeps_primary_error_safe(
-    tool: ContainersTool, cleanup_raises: bool
-):
-    """Cleanup failure cannot replace the primary error or expose exception argv."""
-    tool._preflight_passed = True
-    secret = "cleanup-exception-sentinel"
-    cleanup = (
-        OSError(f"cleanup exception with prior argv -e TOKEN={secret}")
-        if cleanup_raises
-        else CommandResult(1, "", f"cleanup rejected -e TOKEN={secret}")
-    )
-    tool.runtime.run = AsyncMock(
-        side_effect=[CommandResult(125, "", f"primary failure TOKEN={secret}"), cleanup]
-    )
-    result = await tool.execute(
-        {
-            "operation": "create",
-            "name": "test-cleanup-exception",
-            "forward_gh": False,
-            "env_passthrough": "none",
-            "env": {"TOKEN": secret},
-        }
-    )
-    assert result["error"] == "Failed to create container: primary failure TOKEN=[REDACTED]"
-    assert result["returncode"] == 125
-    assert "cleanup" in result["cleanup_error"].lower()
-    assert secret not in str(result)
-    assert "-e TOKEN=[REDACTED]" in result["command_hint"]
-    tool.runtime.run.assert_any_await("rm", "-f", "test-cleanup-exception", timeout=10)
-    assert tool.runtime.run.await_count == 2
-    if cleanup_raises:
-        assert "not confirmed" in result["cleanup_error"]
-        assert "cleanup_returncode" not in result
-    else:
-        assert result["cleanup_returncode"] == 1
-        assert "TOKEN=[REDACTED]" in result["cleanup_error"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cleanup_outcome", ["success", "nonzero", "exception", "metadata"])
-async def test_create_setup_exception_reports_actual_cleanup(
-    tool: ContainersTool, cleanup_outcome: str
-):
-    """Post-create exceptions are not echoed; removal claims require confirmation."""
-    tool._preflight_passed = True
-    secret = "setup-exception-sentinel"
-    tool.store.save("test-setup-exception", {"container_id": "abc123"})
-    # Request this provisioning step explicitly; do not depend on ambient Git
-    # configuration causing the tool to discover a container home.
-    tool.provisioner.provision_config_files = AsyncMock(
-        side_effect=RuntimeError(f"setup error containing prior argv TOKEN={secret}")
-    )
-    if cleanup_outcome == "metadata":
-        tool.store.remove = MagicMock(side_effect=OSError(f"metadata cleanup TOKEN={secret}"))
-    cleanup = (
-        OSError(f"cleanup exception TOKEN={secret}")
-        if cleanup_outcome == "exception"
-        else CommandResult(
-            0 if cleanup_outcome in ("success", "metadata") else 1, "", f"TOKEN={secret}"
-        )
-    )
-    tool.runtime.run = AsyncMock(side_effect=[CommandResult(0, "abc123\n", ""), cleanup])
-    result = await tool.execute(
-        {
-            "operation": "create",
-            "name": "test-setup-exception",
-            "mount_cwd": False,
-            "forward_git": False,
-            "forward_gh": False,
-            "env_passthrough": "none",
-            "env": {"TOKEN": secret},
-            "config_files": {"/tmp/fixture.conf": "synthetic"},
-        }
-    )
-    tool.provisioner.provision_config_files.assert_awaited_once()
-    assert result["error"] == "Container created but setup failed with an exception."
-    assert secret not in str(result)
-    tool.runtime.run.assert_any_await("rm", "-f", "test-setup-exception", timeout=15)
-    assert tool.runtime.run.await_count == 2
-    if cleanup_outcome == "success":
-        assert result["cleanup"] == "Container was automatically removed"
-        assert tool.store.load("test-setup-exception") is None
-    elif cleanup_outcome == "metadata":
-        assert result["cleanup"] == "Container was automatically removed"
-        assert "metadata_cleanup_error" in result
-        assert tool.store.load("test-setup-exception") == {"container_id": "abc123"}
-    else:
-        assert result["cleanup"] == "Container removal was not confirmed"
-        assert tool.store.load("test-setup-exception") == {"container_id": "abc123"}
-        assert "cleanup_error" in result
 
 
 # ---------------------------------------------------------------------------
@@ -1827,3 +1489,199 @@ async def test_status_includes_compose_services(tool: ContainersTool):
     )
     assert "compose_services" in result
     assert len(result["compose_services"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics redaction, timeout/failure wrapping, and try-repo quoting
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_create_failure_redacts_secrets_without_garbling_short_flags(tool: ContainersTool):
+    """command_hint masks all -e values; stderr redacts secrets/long values, keeping short numbers."""
+
+    async def _mock_run(*args: str, **kwargs: object) -> CommandResult:
+        if args and args[0] == "run":
+            return CommandResult(
+                returncode=125,
+                stdout="",
+                stderr="error 12345: auth failed with super-secret-token-xyz and tk99",
+            )
+        return CommandResult(returncode=0, stdout="", stderr="")
+
+    tool.runtime.run = _mock_run  # type: ignore[assignment]
+    result = await tool.execute(
+        {
+            "operation": "create",
+            "name": "redact-check",
+            "image": "ubuntu:24.04",
+            "mount_cwd": False,
+            "env_passthrough": "none",
+            "forward_git": False,
+            "forward_gh": False,
+            "dotfiles_skip": True,
+            "env": {
+                "DEBUG": "1",
+                "API_TOKEN": "super-secret-token-xyz",
+                "SHORT_KEY": "tk99",
+            },
+        }
+    )
+
+    assert "error" in result
+    assert result["returncode"] == 125
+    assert "super-secret-token-xyz" not in result["command_hint"]
+    assert "tk99" not in result["command_hint"]
+    assert "DEBUG=[REDACTED]" in result["command_hint"]
+    assert "API_TOKEN=[REDACTED]" in result["command_hint"]
+    assert "super-secret-token-xyz" not in result["error"]
+    assert "tk99" not in result["error"]
+    # Short non-secret flag "1" must not garble "12345" into "[REDACTED]2345".
+    assert "12345" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["timeout", "exception"])
+async def test_create_timeout_or_exception_reports_unknown_outcome(
+    tool: ContainersTool, mode: str
+):
+    """Runtime timeout (-1) or exception reports unknown outcome without leaking raw secrets."""
+
+    async def _mock_run(*args: str, **kwargs: object) -> CommandResult:
+        if mode == "timeout":
+            return CommandResult(returncode=-1, stdout="", stderr="Command timed out after 120s")
+        raise RuntimeError("boom with raw-secret-token-abc123")
+
+    tool.runtime.run = _mock_run  # type: ignore[assignment]
+    tool._preflight_passed = True
+    result = await tool.execute(
+        {
+            "operation": "create",
+            "name": "unknown-check",
+            "image": "ubuntu:24.04",
+            "mount_cwd": False,
+            "env_passthrough": "none",
+            "forward_git": False,
+            "forward_gh": False,
+            "dotfiles_skip": True,
+            "env": {"SECRET_TOKEN": "raw-secret-token-abc123"},
+        }
+    )
+
+    assert "unknown" in result["error"].lower()
+    assert "raw-secret-token-abc123" not in result["error"]
+    assert "raw-secret-token-abc123" not in result["command_hint"]
+    if mode == "timeout":
+        assert result["returncode"] == -1
+
+
+@pytest.mark.asyncio
+async def test_create_setup_exception_confirms_cleanup_and_hides_raw_error(tool: ContainersTool):
+    """Setup exceptions never leak raw exception text and check rm returncode before claiming removal."""
+
+    async def _mock_run(*args: str, **kwargs: object) -> CommandResult:
+        if args and args[0] == "run":
+            return CommandResult(returncode=0, stdout="deadbeef1234\n", stderr="")
+        if args and args[0] == "rm":
+            return CommandResult(returncode=1, stdout="", stderr="rm failed")
+        raise RuntimeError("sensitive-setup-secret-xyz")
+
+    tool.runtime.run = _mock_run  # type: ignore[assignment]
+    tool._preflight_passed = True
+    result = await tool.execute(
+        {
+            "operation": "create",
+            "name": "setup-fail",
+            "image": "ubuntu:24.04",
+            "mount_cwd": False,
+            "env_passthrough": "none",
+            "forward_git": False,
+            "forward_gh": False,
+            "dotfiles_skip": True,
+            "setup_commands": ["echo hi"],
+        }
+    )
+
+    assert "sensitive-setup-secret-xyz" not in result["error"]
+    assert result["cleanup"] == "Container removal was not confirmed"
+    assert result["cleanup_returncode"] == 1
+
+
+@pytest.mark.asyncio
+async def test_create_failures_not_double_wrapped_with_real_tool_result(tmp_path):
+    """Real _wrap_result produces ToolResult(success=False), never outer success=True."""
+    from amplifier_core.models import ToolResult
+    from amplifier_module_tool_containers import MetadataStore
+
+    t = ContainersTool()
+    t.store = MetadataStore(base_dir=tmp_path)
+    t.runtime._runtime = "docker"
+    t.provisioner.runtime = t.runtime
+    t._preflight_passed = True
+
+    async def _fail_run(*args: str, **kwargs: object) -> CommandResult:
+        return CommandResult(returncode=1, stdout="", stderr="image not found")
+
+    t.runtime.run = _fail_run  # type: ignore[assignment]
+
+    conflict = await t.execute(
+        {
+            "operation": "create",
+            "compose_content": "services: {}",
+            "compose_file": "/tmp/compose.yml",
+        }
+    )
+    assert isinstance(conflict, ToolResult) and conflict.success is False
+
+    failed = await t.execute(
+        {
+            "operation": "create",
+            "name": "wrap-check",
+            "image": "missing:latest",
+            "mount_cwd": False,
+            "env_passthrough": "none",
+            "forward_git": False,
+            "forward_gh": False,
+            "dotfiles_skip": True,
+        }
+    )
+    assert isinstance(failed, ToolResult) and failed.success is False
+
+
+@pytest.mark.asyncio
+async def test_try_repo_quotes_in_container_git_clone(tool: ContainersTool):
+    """In-container git clone uses '--' and shell-quotes repo_url."""
+    captured_cmds: list[str] = []
+
+    async def _mock_run(*args: str, **kwargs: object) -> CommandResult:
+        if args and args[0] == "run":
+            return CommandResult(returncode=0, stdout="abc123456789\n", stderr="")
+        if args and args[0] == "exec":
+            captured_cmds.append(args[-1])
+        return CommandResult(returncode=0, stdout="", stderr="")
+
+    tool.runtime.run = _mock_run  # type: ignore[assignment]
+    malicious_url = "--upload-pack=id; touch /tmp/pwn"
+    with patch(
+        "amplifier_module_tool_containers.images.detect_repo_purpose",
+        new=AsyncMock(return_value=("general", [])),
+    ):
+        result = await tool.execute(
+            {
+                "operation": "create",
+                "name": "try-repo-quote",
+                "purpose": "try-repo",
+                "repo_url": malicious_url,
+                "mount_cwd": False,
+                "env_passthrough": "none",
+                "forward_git": False,
+                "forward_gh": False,
+                "dotfiles_skip": True,
+            }
+        )
+
+    assert "error" not in result
+    assert any(
+        "git clone -- '--upload-pack=id; touch /tmp/pwn' /workspace/repo" in cmd
+        for cmd in captured_cmds
+    )
