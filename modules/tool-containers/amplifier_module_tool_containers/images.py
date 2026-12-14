@@ -162,6 +162,7 @@ async def detect_repo_purpose(repo_url: str) -> tuple[str, list[str]]:
             "clone",
             "--depth=1",
             "--quiet",
+            "--",
             repo_url,
             tmpdir,
             stdout=asyncio.subprocess.PIPE,

@@ -532,6 +532,22 @@ The tool:
 `destroy` automatically runs `compose down` to tear down infrastructure services.
 `status` includes compose service status alongside primary container info.
 
+### Optional Compose safety boundary
+
+When **hooks-container-safety** is mounted alongside **tool-containers**, it
+registers `containers.compose_policy.v1` and Compose startup resolves the
+effective configuration once via `compose config --format json` before starting.
+
+- **Risk review:** Privileged services, added capabilities, devices, host/shared
+  namespaces, custom security options, external resources, and sensitive/socket/SSH
+  host paths (across bind mounts, `secrets.file`, `configs.file`, and `build`
+  contexts/Dockerfiles) prompt via `coordinator.approval_system.request_approval`
+  with a readable non-secret risk summary. Benign plans (including `x-*` anchors)
+  run without prompting.
+- **Frozen plan execution:** `compose up -d` runs from a private mode-0600 JSON
+  snapshot of the evaluated plan with captured env/dotenv files. External file
+  bytes and image/build contents remain mutable host references.
+
 ### Manual Translation (For Fine-Grained Control)
 
 For cases where you need our provisioning on multiple services or want individual control, you can still translate compose YAML into individual tool calls:

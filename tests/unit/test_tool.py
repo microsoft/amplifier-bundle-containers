@@ -1489,3 +1489,199 @@ async def test_status_includes_compose_services(tool: ContainersTool):
     )
     assert "compose_services" in result
     assert len(result["compose_services"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics redaction, timeout/failure wrapping, and try-repo quoting
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_create_failure_redacts_secrets_without_garbling_short_flags(tool: ContainersTool):
+    """command_hint masks all -e values; stderr redacts secrets/long values, keeping short numbers."""
+
+    async def _mock_run(*args: str, **kwargs: object) -> CommandResult:
+        if args and args[0] == "run":
+            return CommandResult(
+                returncode=125,
+                stdout="",
+                stderr="error 12345: auth failed with super-secret-token-xyz and tk99",
+            )
+        return CommandResult(returncode=0, stdout="", stderr="")
+
+    tool.runtime.run = _mock_run  # type: ignore[assignment]
+    result = await tool.execute(
+        {
+            "operation": "create",
+            "name": "redact-check",
+            "image": "ubuntu:24.04",
+            "mount_cwd": False,
+            "env_passthrough": "none",
+            "forward_git": False,
+            "forward_gh": False,
+            "dotfiles_skip": True,
+            "env": {
+                "DEBUG": "1",
+                "API_TOKEN": "super-secret-token-xyz",
+                "SHORT_KEY": "tk99",
+            },
+        }
+    )
+
+    assert "error" in result
+    assert result["returncode"] == 125
+    assert "super-secret-token-xyz" not in result["command_hint"]
+    assert "tk99" not in result["command_hint"]
+    assert "DEBUG=[REDACTED]" in result["command_hint"]
+    assert "API_TOKEN=[REDACTED]" in result["command_hint"]
+    assert "super-secret-token-xyz" not in result["error"]
+    assert "tk99" not in result["error"]
+    # Short non-secret flag "1" must not garble "12345" into "[REDACTED]2345".
+    assert "12345" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["timeout", "exception"])
+async def test_create_timeout_or_exception_reports_unknown_outcome(
+    tool: ContainersTool, mode: str
+):
+    """Runtime timeout (-1) or exception reports unknown outcome without leaking raw secrets."""
+
+    async def _mock_run(*args: str, **kwargs: object) -> CommandResult:
+        if mode == "timeout":
+            return CommandResult(returncode=-1, stdout="", stderr="Command timed out after 120s")
+        raise RuntimeError("boom with raw-secret-token-abc123")
+
+    tool.runtime.run = _mock_run  # type: ignore[assignment]
+    tool._preflight_passed = True
+    result = await tool.execute(
+        {
+            "operation": "create",
+            "name": "unknown-check",
+            "image": "ubuntu:24.04",
+            "mount_cwd": False,
+            "env_passthrough": "none",
+            "forward_git": False,
+            "forward_gh": False,
+            "dotfiles_skip": True,
+            "env": {"SECRET_TOKEN": "raw-secret-token-abc123"},
+        }
+    )
+
+    assert "unknown" in result["error"].lower()
+    assert "raw-secret-token-abc123" not in result["error"]
+    assert "raw-secret-token-abc123" not in result["command_hint"]
+    if mode == "timeout":
+        assert result["returncode"] == -1
+
+
+@pytest.mark.asyncio
+async def test_create_setup_exception_confirms_cleanup_and_hides_raw_error(tool: ContainersTool):
+    """Setup exceptions never leak raw exception text and check rm returncode before claiming removal."""
+
+    async def _mock_run(*args: str, **kwargs: object) -> CommandResult:
+        if args and args[0] == "run":
+            return CommandResult(returncode=0, stdout="deadbeef1234\n", stderr="")
+        if args and args[0] == "rm":
+            return CommandResult(returncode=1, stdout="", stderr="rm failed")
+        raise RuntimeError("sensitive-setup-secret-xyz")
+
+    tool.runtime.run = _mock_run  # type: ignore[assignment]
+    tool._preflight_passed = True
+    result = await tool.execute(
+        {
+            "operation": "create",
+            "name": "setup-fail",
+            "image": "ubuntu:24.04",
+            "mount_cwd": False,
+            "env_passthrough": "none",
+            "forward_git": False,
+            "forward_gh": False,
+            "dotfiles_skip": True,
+            "setup_commands": ["echo hi"],
+        }
+    )
+
+    assert "sensitive-setup-secret-xyz" not in result["error"]
+    assert result["cleanup"] == "Container removal was not confirmed"
+    assert result["cleanup_returncode"] == 1
+
+
+@pytest.mark.asyncio
+async def test_create_failures_not_double_wrapped_with_real_tool_result(tmp_path):
+    """Real _wrap_result produces ToolResult(success=False), never outer success=True."""
+    from amplifier_core.models import ToolResult
+    from amplifier_module_tool_containers import MetadataStore
+
+    t = ContainersTool()
+    t.store = MetadataStore(base_dir=tmp_path)
+    t.runtime._runtime = "docker"
+    t.provisioner.runtime = t.runtime
+    t._preflight_passed = True
+
+    async def _fail_run(*args: str, **kwargs: object) -> CommandResult:
+        return CommandResult(returncode=1, stdout="", stderr="image not found")
+
+    t.runtime.run = _fail_run  # type: ignore[assignment]
+
+    conflict = await t.execute(
+        {
+            "operation": "create",
+            "compose_content": "services: {}",
+            "compose_file": "/tmp/compose.yml",
+        }
+    )
+    assert isinstance(conflict, ToolResult) and conflict.success is False
+
+    failed = await t.execute(
+        {
+            "operation": "create",
+            "name": "wrap-check",
+            "image": "missing:latest",
+            "mount_cwd": False,
+            "env_passthrough": "none",
+            "forward_git": False,
+            "forward_gh": False,
+            "dotfiles_skip": True,
+        }
+    )
+    assert isinstance(failed, ToolResult) and failed.success is False
+
+
+@pytest.mark.asyncio
+async def test_try_repo_quotes_in_container_git_clone(tool: ContainersTool):
+    """In-container git clone uses '--' and shell-quotes repo_url."""
+    captured_cmds: list[str] = []
+
+    async def _mock_run(*args: str, **kwargs: object) -> CommandResult:
+        if args and args[0] == "run":
+            return CommandResult(returncode=0, stdout="abc123456789\n", stderr="")
+        if args and args[0] == "exec":
+            captured_cmds.append(args[-1])
+        return CommandResult(returncode=0, stdout="", stderr="")
+
+    tool.runtime.run = _mock_run  # type: ignore[assignment]
+    malicious_url = "--upload-pack=id; touch /tmp/pwn"
+    with patch(
+        "amplifier_module_tool_containers.images.detect_repo_purpose",
+        new=AsyncMock(return_value=("general", [])),
+    ):
+        result = await tool.execute(
+            {
+                "operation": "create",
+                "name": "try-repo-quote",
+                "purpose": "try-repo",
+                "repo_url": malicious_url,
+                "mount_cwd": False,
+                "env_passthrough": "none",
+                "forward_git": False,
+                "forward_gh": False,
+                "dotfiles_skip": True,
+            }
+        )
+
+    assert "error" not in result
+    assert any(
+        "git clone -- '--upload-pack=id; touch /tmp/pwn' /workspace/repo" in cmd
+        for cmd in captured_cmds
+    )

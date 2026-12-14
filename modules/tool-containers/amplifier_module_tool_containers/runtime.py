@@ -32,7 +32,13 @@ class ContainerRuntime:
                 return candidate
         return None
 
-    async def run(self, *args: str, timeout: int = 300) -> CommandResult:
+    async def run(
+        self,
+        *args: str,
+        timeout: int = 300,
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+    ) -> CommandResult:
         """Execute a runtime command and return structured result."""
         runtime = await self.detect()
         if runtime is None:
@@ -41,11 +47,17 @@ class ContainerRuntime:
                 stdout="",
                 stderr="No container runtime (docker/podman) found on PATH",
             )
+        context = {}
+        if env is not None:
+            context["env"] = env
+        if cwd is not None:
+            context["cwd"] = cwd
         proc = await asyncio.create_subprocess_exec(
             runtime,
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **context,
         )
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout)

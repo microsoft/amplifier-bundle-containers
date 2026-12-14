@@ -3,10 +3,31 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import os
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .runtime import ContainerRuntime
+
+COMPOSE_POLICY_CAPABILITY = "containers.compose_policy.v1"
+
+
+class ComposePolicyError(Exception):
+    """A safe, fixed-text failure at the protected Compose boundary."""
+
+
+@dataclass(frozen=True)
+class PreparedCompose:
+    """Normalized Compose plan resolved once by the engine."""
+
+    project: str
+    directory: str
+    cwd: str
+    environment: dict[str, str] = field(repr=False)
+    env_files: tuple[str, ...] = field(repr=False)
+    canonical: str = field(repr=False)
 
 
 @dataclass
@@ -34,6 +55,116 @@ class ComposeManager:
         result = await self.runtime.run("compose", "version", timeout=10)
         return result.returncode == 0
 
+    async def prepare(self, compose_file: str, project_name: str) -> PreparedCompose:
+        """Resolve the effective Compose configuration once via the engine."""
+        source = os.path.abspath(compose_file)
+        directory = os.path.dirname(source)
+        environment = dict(os.environ)
+        cwd = os.getcwd()
+        env_paths = [p for p in environment.get("COMPOSE_ENV_FILES", "").split(",") if p]
+        if not env_paths:
+            dotenv = Path(directory) / ".env"
+            disabled = environment.get("COMPOSE_DISABLE_ENV_FILE", "").lower() in ("true", "1")
+            env_paths = [str(dotenv)] if not disabled and dotenv.exists() else []
+        env_files = tuple(Path(path).read_text() for path in env_paths)
+        runtime = await self.runtime.detect()
+        if runtime is None:
+            raise ComposePolicyError("Compose runtime is unavailable.")
+        result = await self.runtime.run(
+            "compose", "-f", source, "-p", project_name,
+            "--project-directory", directory, "config", "--format", "json",
+            timeout=60, env=environment, cwd=cwd,
+        )
+        if result.returncode != 0:
+            raise ComposePolicyError("Compose effective configuration could not be resolved.")
+        try:
+            data = json.loads(result.stdout)
+            if not isinstance(data, dict) or not isinstance(data.get("services"), dict):
+                raise ValueError
+            if "include" in data or any(
+                key in service
+                for service in data["services"].values()
+                for key in ("extends", "env_file")
+            ):
+                raise ValueError
+        except (ValueError, TypeError):
+            raise ComposePolicyError("Compose configuration is not fully normalized.") from None
+        return PreparedCompose(
+            project_name, directory, cwd, environment, env_files, json.dumps(data, sort_keys=True)
+        )
+
+    async def guarded_up(
+        self, compose_file: str, project_name: str, coordinator: Any, policy: Any
+    ) -> ComposeResult:
+        """Enforce optional policy on the resolved plan, then run that frozen plan."""
+        startup_attempted = False
+        try:
+            plan = await self.prepare(compose_file, project_name)
+            risks = policy.evaluate_compose(
+                json.loads(plan.canonical), base_dir=plan.directory, cwd=plan.cwd
+            )
+            if risks:
+                approval = getattr(coordinator, "approval_system", None)
+                request = getattr(approval, "request_approval", None)
+                if not callable(request):
+                    raise ComposePolicyError("Compose approval capability is unavailable.")
+                # Readable non-secret summary; never include env values or secret contents.
+                prompt = (
+                    "Container Compose safety review required:\n"
+                    + "\n".join(f"  - {risk}" for risk in risks)
+                    + "\n\nExternal file data and image/build contents are not frozen.\n"
+                    + "Allow this Compose plan?"
+                )
+                decision = await request(
+                    prompt=prompt, options=["allow", "deny"], timeout=300.0, default="deny"
+                )
+                if not (isinstance(decision, str) and decision == "allow"):
+                    raise ComposePolicyError("Compose operation was not approved.")
+
+            # Run the exact evaluated plan from a private 0600 file with captured env/dotenv.
+            with tempfile.TemporaryDirectory(prefix="amp-compose-plan-") as private_dir:
+                os.chmod(private_dir, 0o700)
+                frozen = Path(private_dir) / "compose.json"
+                fd = os.open(frozen, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as stream:
+                    stream.write(plan.canonical)
+                env_args = []
+                for index, content in enumerate(plan.env_files):
+                    env_path = Path(private_dir) / f"env-{index}"
+                    fd = os.open(env_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "w") as stream:
+                        stream.write(content)
+                    env_args.extend(["--env-file", str(env_path)])
+                if not env_args:
+                    env_args = ["--env-file", os.devnull]
+                startup_attempted = True
+                result = await self.runtime.run(
+                    "compose", "-f", str(frozen), "-p", plan.project,
+                    "--project-directory", plan.directory, *env_args, "up", "-d",
+                    timeout=300, env=plan.environment, cwd=plan.cwd,
+                )
+                if result.returncode == 0:
+                    return ComposeResult(True, "", "")
+                if result.returncode == -1:
+                    return ComposeResult(
+                        False,
+                        "",
+                        "Compose startup outcome is unknown after a timeout; inspect runtime state.",
+                    )
+                return ComposeResult(False, "", "Compose startup failed; inspect runtime state.")
+        except ComposePolicyError as exc:
+            return ComposeResult(False, "", str(exc))
+        except Exception:
+            if startup_attempted:
+                return ComposeResult(
+                    False, "",
+                    "Compose startup outcome is unknown after a runtime exception; "
+                    "inspect state before retrying.",
+                )
+            return ComposeResult(
+                False, "", "Compose policy check or execution failed; inspect state."
+            )
+
     async def up(
         self,
         compose_file: str,
@@ -51,6 +182,12 @@ class ComposeManager:
         if detach:
             args.append("-d")
         result = await self.runtime.run(*args, timeout=300)
+        if result.returncode == -1:
+            return ComposeResult(
+                success=False,
+                stdout="",
+                stderr="Compose startup outcome is unknown after a timeout; inspect runtime state.",
+            )
         return ComposeResult(
             success=result.returncode == 0,
             stdout=result.stdout,
