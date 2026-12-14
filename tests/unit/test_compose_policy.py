@@ -202,12 +202,43 @@ async def test_benign_plan_and_x_anchors_run_without_approval_adapter(tmp_path: 
             "buildx_unknown_scheme_context",
             {"services": {"app": {"build": {"context": "x://../../../../.ssh"}}}},
         ),
+        (
+            "buildx_uppercase_http_scheme_context",
+            {"services": {"app": {"build": {"context": "HTTP://127.0.0.1:9/../../../../../.ssh"}}}},
+        ),
+        (
+            "buildx_git_url_traversal_fallback",
+            {"services": {"app": {"build": {"context": "git://127.0.0.1:9/%zz/../../../../../../.ssh"}}}},
+        ),
+        (
+            "buildx_docker_image_main_context",
+            {"services": {"app": {"build": {"context": "docker-image://127.0.0.1:9/../../../../../.ssh"}}}},
+        ),
+        (
+            "buildx_cwd_dockerfile",
+            {"services": {"app": {"build": {"context": "/home/dev/project", "dockerfile": "cwd:///etc/hostname"}}}},
+        ),
     ],
 )
 def test_evaluate_compose_flags_elevated_settings_and_sensitive_host_files(case: str, plan: dict):
     hooks = ContainerSafetyHooks()
-    risks = hooks.evaluate_compose(plan, base_dir="/home/dev/project")
+    risks = hooks.evaluate_compose(plan, base_dir="/home/dev/project", cwd="/home/dev/project")
     assert risks, f"Expected risk for {case}"
+
+
+def test_benign_remote_build_urls_and_docker_image_additional_context_stay_quiet():
+    hooks = ContainerSafetyHooks()
+    plan = {
+        "services": {
+            "app": {
+                "build": {
+                    "context": "https://github.com/example/app.git#main",
+                    "additional_contexts": {"base": "docker-image://alpine:3.20"},
+                }
+            }
+        }
+    }
+    assert hooks.evaluate_compose(plan, base_dir="/home/dev/project", cwd="/home/dev/project") == []
 
 
 def test_relative_dockerfile_resolves_against_build_context_not_project_dir():

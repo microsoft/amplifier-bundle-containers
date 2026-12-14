@@ -36,7 +36,8 @@ sysctls tmpfs tty ulimits use_api_socket user userns_mode uts volumes volumes_fr
 working_dir
 """.split())
 
-_REMOTE_BUILD_SCHEME_RE = re.compile(r"^(?:https?|git|ssh|docker-image)://", re.IGNORECASE)
+_REMOTE_CONTEXT_SCHEME_RE = re.compile(r"^(?:https?|git|ssh)://")
+_ADDITIONAL_CONTEXT_SCHEME_RE = re.compile(r"^(?:https?|git|ssh|docker-image)://")
 _ANY_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
 _ELEVATED_SERVICE_KEYS = (
@@ -83,23 +84,8 @@ class ContainerSafetyHooks:
         self.auto_cleanup = self.config.get("auto_cleanup_on_session_end", True)
         self._session_containers: list[str] = []
 
-    def _classify_host_path(
-        self, raw_path: str, *, base_dir: str | None = None, allow_url: bool = False
-    ) -> str | None:
-        """Classify a host path reference as socket, ssh, sensitive system path, or unknown scheme."""
-        if not raw_path:
-            return None
-        if allow_url:
-            if _REMOTE_BUILD_SCHEME_RE.match(raw_path):
-                return None
-            if raw_path.lower().startswith("cwd://"):
-                raw_path = raw_path[6:]
-            elif _ANY_SCHEME_RE.match(raw_path):
-                return "unrecognized_scheme"
-        expanded = os.path.expanduser(raw_path)
-        if base_dir and not os.path.isabs(expanded):
-            expanded = os.path.join(base_dir, expanded)
-        resolved = os.path.realpath(expanded)
+    def _classify_resolved_path(self, resolved: str) -> str | None:
+        """Classify an already-resolved host path as socket, ssh, or sensitive."""
         try:
             is_socket = stat.S_ISSOCK(os.stat(resolved).st_mode)
         except OSError:
@@ -124,8 +110,43 @@ class ContainerSafetyHooks:
             return "sensitive"
         return None
 
+    def _classify_host_path(
+        self,
+        raw_path: str,
+        *,
+        base_dir: str | None = None,
+        cwd: str | None = None,
+        allow_url: bool = False,
+        allow_docker_image: bool = False,
+        allow_cwd: bool = False,
+    ) -> str | None:
+        """Classify a host path reference, also checking URL-like strings as local paths."""
+        if not raw_path:
+            return None
+        candidate = raw_path
+        if (allow_url or allow_cwd) and candidate.startswith("cwd://"):
+            candidate = candidate[6:]
+        elif allow_url and _ANY_SCHEME_RE.match(candidate):
+            allowed_re = _ADDITIONAL_CONTEXT_SCHEME_RE if allow_docker_image else _REMOTE_CONTEXT_SCHEME_RE
+            if not allowed_re.match(candidate):
+                return "unrecognized_scheme"
+            # Do not return early: buildx can fall back to interpreting URL-like strings locally.
+        expanded = os.path.expanduser(candidate)
+        if os.path.isabs(expanded):
+            return self._classify_resolved_path(os.path.realpath(expanded))
+        bases = [b for b in (base_dir, cwd) if b] or [None]
+        for base in bases:
+            joined = os.path.join(base, expanded) if base else expanded
+            if kind := self._classify_resolved_path(os.path.realpath(joined)):
+                return kind
+        return None
+
     def evaluate_compose(
-        self, data: dict[str, Any], *, base_dir: str | None = None
+        self,
+        data: dict[str, Any],
+        *,
+        base_dir: str | None = None,
+        cwd: str | None = None,
     ) -> list[str]:
         """Return readable, non-secret risk summaries for an engine-resolved Compose plan."""
         risks: list[str] = []
@@ -201,7 +222,9 @@ class ContainerSafetyHooks:
 
             build = service.get("build")
             if isinstance(build, str):
-                if kind := self._classify_host_path(build, base_dir=base_dir, allow_url=True):
+                if kind := self._classify_host_path(
+                    build, base_dir=base_dir, cwd=cwd, allow_url=True
+                ):
                     risks.append(f"service '{svc_name}': {kind} build context '{build}'")
             elif isinstance(build, dict):
                 if (
@@ -212,19 +235,24 @@ class ContainerSafetyHooks:
                 ctx_base = base_dir
                 ctx_val = build.get("context")
                 if isinstance(ctx_val, str):
-                    if kind := self._classify_host_path(ctx_val, base_dir=base_dir, allow_url=True):
+                    if kind := self._classify_host_path(
+                        ctx_val, base_dir=base_dir, cwd=cwd, allow_url=True
+                    ):
                         risks.append(f"service '{svc_name}': {kind} build context '{ctx_val}'")
-                    if not _REMOTE_BUILD_SCHEME_RE.match(ctx_val):
-                        local_ctx = ctx_val[6:] if ctx_val.lower().startswith("cwd://") else ctx_val
+                    if not _REMOTE_CONTEXT_SCHEME_RE.match(ctx_val):
+                        local_ctx = ctx_val[6:] if ctx_val.startswith("cwd://") else ctx_val
                         expanded_ctx = os.path.expanduser(local_ctx)
+                        anchor = cwd if ctx_val.startswith("cwd://") and cwd else base_dir
                         ctx_base = (
                             expanded_ctx
-                            if os.path.isabs(expanded_ctx) or not base_dir
-                            else os.path.join(base_dir, expanded_ctx)
+                            if os.path.isabs(expanded_ctx) or not anchor
+                            else os.path.join(anchor, expanded_ctx)
                         )
                 if isinstance(build.get("dockerfile"), str):
                     df = build["dockerfile"]
-                    if kind := self._classify_host_path(df, base_dir=ctx_base):
+                    if kind := self._classify_host_path(
+                        df, base_dir=ctx_base, cwd=cwd, allow_cwd=True
+                    ):
                         risks.append(f"service '{svc_name}': {kind} dockerfile '{df}'")
                 extra_ctx = build.get("additional_contexts")
                 extra_paths: list[str] = []
@@ -237,7 +265,13 @@ class ContainerSafetyHooks:
                         if isinstance(item, str) and "=" in item
                     ]
                 for bpath in extra_paths:
-                    if kind := self._classify_host_path(bpath, base_dir=base_dir, allow_url=True):
+                    if kind := self._classify_host_path(
+                        bpath,
+                        base_dir=base_dir,
+                        cwd=cwd,
+                        allow_url=True,
+                        allow_docker_image=True,
+                    ):
                         risks.append(f"service '{svc_name}': {kind} additional_context '{bpath}'")
 
         for vol_name, volume in (data.get("volumes") or {}).items():

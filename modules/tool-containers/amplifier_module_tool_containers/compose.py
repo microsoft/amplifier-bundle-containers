@@ -100,7 +100,9 @@ class ComposeManager:
         startup_attempted = False
         try:
             plan = await self.prepare(compose_file, project_name)
-            risks = policy.evaluate_compose(json.loads(plan.canonical), base_dir=plan.directory)
+            risks = policy.evaluate_compose(
+                json.loads(plan.canonical), base_dir=plan.directory, cwd=plan.cwd
+            )
             if risks:
                 approval = getattr(coordinator, "approval_system", None)
                 request = getattr(approval, "request_approval", None)
