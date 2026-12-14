@@ -251,6 +251,20 @@ async def test_benign_plan_and_x_anchors_run_without_approval_adapter(tmp_path: 
                 "secrets": {"k": {"file": '/home/dev/project/${".ss"}h/id_probe'}},
             },
         ),
+        (
+            "buildx_secret_file_csv_injection",
+            {
+                "services": {"app": {"build": {"context": "/home/dev/project", "secrets": ["k"]}}},
+                "secrets": {"k": {"file": "/home/dev/project/ok.txt,src=/etc/hostname"}},
+            },
+        ),
+        (
+            "buildx_secret_env_csv_injection",
+            {
+                "services": {"app": {"build": {"context": "/home/dev/project", "secrets": ["k"]}}},
+                "secrets": {"k": {"environment": "X,env=,type=file,src=/etc/hostname"}},
+            },
+        ),
     ],
 )
 def test_evaluate_compose_flags_elevated_settings_and_sensitive_host_files(case: str, plan: dict):

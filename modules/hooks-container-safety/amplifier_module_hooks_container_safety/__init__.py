@@ -39,6 +39,7 @@ working_dir
 _REMOTE_CONTEXT_SCHEME_RE = re.compile(r"^(?:https?|git|ssh)://")
 _ADDITIONAL_CONTEXT_SCHEME_RE = re.compile(r"^(?:https?|git|ssh|docker-image)://")
 _ANY_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 _ELEVATED_SERVICE_KEYS = (
     "cgroup", "cgroup_parent", "credential_spec", "develop", "isolation",
@@ -330,14 +331,17 @@ class ContainerSafetyHooks:
                     continue
                 file_path = resource.get("file")
                 if isinstance(file_path, str):
-                    if _has_bake_interpolation(file_path):
+                    if "," in file_path or _has_bake_interpolation(file_path):
                         risks.append(
-                            f"{res_kind[:-1]} '{res_name}': file path contains template interpolation"
+                            f"{res_kind[:-1]} '{res_name}': file path contains option/template syntax"
                         )
                     elif kind := self._classify_host_path(file_path, base_dir=base_dir, cwd=cwd):
                         risks.append(
                             f"{res_kind[:-1]} '{res_name}': {kind} host file '{file_path}'"
                         )
+                env_name = resource.get("environment")
+                if isinstance(env_name, str) and not _ENV_VAR_NAME_RE.match(env_name):
+                    risks.append(f"{res_kind[:-1]} '{res_name}': non-identifier environment name")
                 if resource.get("external"):
                     risks.append(f"{res_kind[:-1]} '{res_name}': external resource")
         return sorted(set(risks))
