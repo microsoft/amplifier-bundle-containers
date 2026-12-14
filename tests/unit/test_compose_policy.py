@@ -244,6 +244,13 @@ async def test_benign_plan_and_x_anchors_run_without_approval_adapter(tmp_path: 
             "buildx_hcl_percent_directive",
             {"services": {"app": {"build": {"context": "/home/dev/project/%{ if true }.ss%{ endif }h"}}}},
         ),
+        (
+            "buildx_hcl_secret_file_interpolation",
+            {
+                "services": {"app": {"build": {"context": "/home/dev/project", "secrets": ["k"]}}},
+                "secrets": {"k": {"file": '/home/dev/project/${".ss"}h/id_probe'}},
+            },
+        ),
     ],
 )
 def test_evaluate_compose_flags_elevated_settings_and_sensitive_host_files(case: str, plan: dict):

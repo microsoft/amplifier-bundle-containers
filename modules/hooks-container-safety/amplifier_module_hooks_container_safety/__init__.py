@@ -112,15 +112,22 @@ class ContainerSafetyHooks:
             return "socket"
         if "ssh_forwarding" in self.require_approval and ".ssh" in resolved.split("/"):
             return "ssh"
-        if "sensitive_mounts" in self.require_approval and (
-            self._is_sensitive_path(resolved)
-            or any(
-                resolved.startswith(prefix.rstrip("/") + "/")
+        if "sensitive_mounts" in self.require_approval:
+            expanded_prefixes = {
+                p.rstrip("/")
                 for prefix in self.sensitive_prefixes
-                if prefix.rstrip("/") not in ("", "/home")
-            )
-        ):
-            return "sensitive"
+                for p in (prefix, os.path.realpath(prefix))
+            }
+            if (
+                self._is_sensitive_path(resolved)
+                or resolved.rstrip("/") in expanded_prefixes
+                or any(
+                    resolved.startswith(p + "/")
+                    for p in expanded_prefixes
+                    if p not in ("", "/home", os.path.realpath("/home").rstrip("/"))
+                )
+            ):
+                return "sensitive"
         return None
 
     def _classify_host_path(
@@ -323,7 +330,11 @@ class ContainerSafetyHooks:
                     continue
                 file_path = resource.get("file")
                 if isinstance(file_path, str):
-                    if kind := self._classify_host_path(file_path, base_dir=base_dir):
+                    if _has_bake_interpolation(file_path):
+                        risks.append(
+                            f"{res_kind[:-1]} '{res_name}': file path contains template interpolation"
+                        )
+                    elif kind := self._classify_host_path(file_path, base_dir=base_dir, cwd=cwd):
                         risks.append(
                             f"{res_kind[:-1]} '{res_name}': {kind} host file '{file_path}'"
                         )
