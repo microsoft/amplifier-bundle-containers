@@ -603,6 +603,10 @@ class ContainersTool:
                     if self.coordinator is not None
                     else None
                 )
+            except Exception:
+                policy = None
+                compose_result = ComposeResult(False, "", "Compose policy capability failed.")
+            else:
                 if policy is not None:
                     compose_result = await compose_mgr.guarded_up(
                         compose_file_path, compose_project, self.coordinator, policy
@@ -610,8 +614,6 @@ class ContainersTool:
                 else:
                     # Explicit legacy behavior when the optional safety pair is absent.
                     compose_result = await compose_mgr.up(compose_file_path, compose_project)
-            except Exception:
-                compose_result = ComposeResult(False, "", "Compose policy capability failed.")
             if not compose_result.success:
                 # Clean up temp file if we created one
                 if compose_content:

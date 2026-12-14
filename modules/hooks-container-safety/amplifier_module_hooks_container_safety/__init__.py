@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import stat
 from typing import Any
 
@@ -19,6 +20,23 @@ __amplifier_module_type__ = "hook"
 logger = logging.getLogger(__name__)
 
 COMPOSE_POLICY_CAPABILITY = "containers.compose_policy.v1"
+
+# Understood service fields; unknown engine fields (e.g. host-executing `provider`) require review.
+_KNOWN_SERVICE_FIELDS = set("""
+attach annotations blkio_config build cap_add cap_drop cgroup cgroup_parent
+command configs container_name cpu_count cpu_percent cpu_period cpu_quota cpu_rt_period
+cpu_rt_runtime cpu_shares cpus cpuset credential_spec depends_on deploy develop
+device_cgroup_rules devices dns dns_opt dns_search domainname entrypoint environment
+expose extra_hosts gpus group_add healthcheck hostname image init ipc isolation labels
+label_file links logging mac_address mem_limit mem_reservation mem_swappiness memswap_limit
+network_mode networks oom_kill_disable oom_score_adj pid pids_limit platform ports
+post_start pre_stop privileged profiles pull_policy read_only restart runtime scale
+secrets security_opt shm_size stdin_open stop_grace_period stop_signal storage_opt
+sysctls tmpfs tty ulimits use_api_socket user userns_mode uts volumes volumes_from
+working_dir
+""".split())
+
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
 _ELEVATED_SERVICE_KEYS = (
     "cgroup", "cgroup_parent", "credential_spec", "develop", "isolation",
@@ -64,9 +82,11 @@ class ContainerSafetyHooks:
         self.auto_cleanup = self.config.get("auto_cleanup_on_session_end", True)
         self._session_containers: list[str] = []
 
-    def _classify_host_path(self, raw_path: str, *, base_dir: str | None = None) -> str | None:
+    def _classify_host_path(
+        self, raw_path: str, *, base_dir: str | None = None, allow_url: bool = False
+    ) -> str | None:
         """Classify a host path reference as socket, ssh, or sensitive system path."""
-        if not raw_path or "://" in raw_path:
+        if not raw_path or (allow_url and _URL_SCHEME_RE.match(raw_path)):
             return None
         expanded = os.path.expanduser(raw_path)
         if base_dir and not os.path.isabs(expanded):
@@ -113,6 +133,13 @@ class ContainerSafetyHooks:
             if not isinstance(service, dict):
                 risks.append(f"service '{svc_name}': invalid configuration")
                 continue
+            unknown_svc = sorted(
+                k for k in service if k not in _KNOWN_SERVICE_FIELDS and not k.startswith("x-")
+            )
+            if unknown_svc:
+                risks.append(
+                    f"service '{svc_name}': unrecognized settings ({', '.join(unknown_svc)})"
+                )
             if service.get("privileged"):
                 risks.append(f"service '{svc_name}': privileged mode")
             if service.get("cap_add"):
@@ -166,7 +193,7 @@ class ContainerSafetyHooks:
 
             build = service.get("build")
             if isinstance(build, str):
-                if kind := self._classify_host_path(build, base_dir=base_dir):
+                if kind := self._classify_host_path(build, base_dir=base_dir, allow_url=True):
                     risks.append(f"service '{svc_name}': {kind} build context '{build}'")
             elif isinstance(build, dict):
                 if (
@@ -174,23 +201,35 @@ class ContainerSafetyHooks:
                     or build.get("network") == "host"
                 ):
                     risks.append(f"service '{svc_name}': elevated build permissions")
-                build_paths: list[tuple[str, str]] = []
-                if isinstance(build.get("context"), str):
-                    build_paths.append(("build context", build["context"]))
+                ctx_base = base_dir
+                ctx_val = build.get("context")
+                if isinstance(ctx_val, str):
+                    if kind := self._classify_host_path(ctx_val, base_dir=base_dir, allow_url=True):
+                        risks.append(f"service '{svc_name}': {kind} build context '{ctx_val}'")
+                    if not _URL_SCHEME_RE.match(ctx_val):
+                        expanded_ctx = os.path.expanduser(ctx_val)
+                        ctx_base = (
+                            expanded_ctx
+                            if os.path.isabs(expanded_ctx) or not base_dir
+                            else os.path.join(base_dir, expanded_ctx)
+                        )
                 if isinstance(build.get("dockerfile"), str):
-                    build_paths.append(("dockerfile", build["dockerfile"]))
+                    df = build["dockerfile"]
+                    if kind := self._classify_host_path(df, base_dir=ctx_base):
+                        risks.append(f"service '{svc_name}': {kind} dockerfile '{df}'")
                 extra_ctx = build.get("additional_contexts")
+                extra_paths: list[str] = []
                 if isinstance(extra_ctx, dict):
-                    for val in extra_ctx.values():
-                        if isinstance(val, str):
-                            build_paths.append(("additional_context", val))
+                    extra_paths = [v for v in extra_ctx.values() if isinstance(v, str)]
                 elif isinstance(extra_ctx, list):
-                    for item in extra_ctx:
-                        if isinstance(item, str) and "=" in item:
-                            build_paths.append(("additional_context", item.split("=", 1)[1]))
-                for label, bpath in build_paths:
-                    if kind := self._classify_host_path(bpath, base_dir=base_dir):
-                        risks.append(f"service '{svc_name}': {kind} {label} '{bpath}'")
+                    extra_paths = [
+                        item.split("=", 1)[1]
+                        for item in extra_ctx
+                        if isinstance(item, str) and "=" in item
+                    ]
+                for bpath in extra_paths:
+                    if kind := self._classify_host_path(bpath, base_dir=base_dir, allow_url=True):
+                        risks.append(f"service '{svc_name}': {kind} additional_context '{bpath}'")
 
         for vol_name, volume in (data.get("volumes") or {}).items():
             if not isinstance(volume, dict):

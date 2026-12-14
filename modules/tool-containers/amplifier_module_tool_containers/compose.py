@@ -180,6 +180,12 @@ class ComposeManager:
         if detach:
             args.append("-d")
         result = await self.runtime.run(*args, timeout=300)
+        if result.returncode == -1:
+            return ComposeResult(
+                success=False,
+                stdout="",
+                stderr="Compose startup outcome is unknown after a timeout; inspect runtime state.",
+            )
         return ComposeResult(
             success=result.returncode == 0,
             stdout=result.stdout,

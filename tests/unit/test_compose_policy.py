@@ -156,12 +156,79 @@ async def test_benign_plan_and_x_anchors_run_without_approval_adapter(tmp_path: 
                 }
             },
         ),
+        (
+            "unknown_service_provider_host_exec",
+            {
+                "services": {
+                    "app": {"provider": {"type": "/tmp/run-on-host.sh"}}
+                }
+            },
+        ),
+        (
+            "embedded_url_separator_in_bind_source",
+            {
+                "services": {
+                    "app": {
+                        "image": "alpine",
+                        "volumes": [
+                            {
+                                "type": "bind",
+                                "source": "/tmp/x://../../../../var/run/docker.sock",
+                                "target": "/mnt/sock",
+                            }
+                        ],
+                    }
+                }
+            },
+        ),
+        (
+            "relative_dockerfile_against_build_context",
+            {
+                "services": {
+                    "app": {
+                        "build": {
+                            "context": "/etc",
+                            "dockerfile": "shadow",
+                        }
+                    }
+                }
+            },
+        ),
     ],
 )
 def test_evaluate_compose_flags_elevated_settings_and_sensitive_host_files(case: str, plan: dict):
     hooks = ContainerSafetyHooks()
-    risks = hooks.evaluate_compose(plan)
+    risks = hooks.evaluate_compose(plan, base_dir="/home/dev/project")
     assert risks, f"Expected risk for {case}"
+
+
+def test_relative_dockerfile_resolves_against_build_context_not_project_dir():
+    hooks = ContainerSafetyHooks()
+    # context is /home/dev/project/sub, dockerfile is ../../../../etc/shadow -> resolves to /etc/shadow
+    plan = {
+        "services": {
+            "app": {
+                "build": {
+                    "context": "/home/dev/project/sub",
+                    "dockerfile": "../../../../etc/shadow",
+                }
+            }
+        }
+    }
+    risks = hooks.evaluate_compose(plan, base_dir="/home/dev")
+    assert any("dockerfile" in r for r in risks)
+
+
+@pytest.mark.asyncio
+async def test_legacy_compose_up_timeout_reports_unknown_outcome():
+    runtime = ContainerRuntime()
+    runtime._runtime = "docker"
+    runtime.run = AsyncMock(  # type: ignore[method-assign]
+        return_value=CommandResult(-1, "", "Command timed out after 300s")
+    )
+    res = await ComposeManager(runtime).up("/tmp/compose.yml", "demo")
+    assert res.success is False
+    assert "unknown" in res.stderr.lower()
 
 
 @pytest.mark.asyncio
